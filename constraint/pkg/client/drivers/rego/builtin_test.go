@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"net/http"
+	"reflect"
 	"testing"
 	"time"
 
@@ -51,6 +52,95 @@ func TestExternalDataBuiltinDoesNotCacheSystemErrors(t *testing.T) {
 	second := callExternalDataBuiltin(t, d, "key")
 	if second.SystemError != "" {
 		t.Fatalf("system error = %q, want empty", second.SystemError)
+	}
+	if callCount != 2 {
+		t.Fatalf("provider called %d times, want 2", callCount)
+	}
+}
+
+func TestExternalDataBuiltinDoesNotCacheUnsuccessfulResponses(t *testing.T) {
+	callCount := 0
+	d := newExternalDataBuiltinTestDriver(t, func(_ context.Context, _ *unversioned.Provider, keys []string, _ *tls.Certificate) (*externaldata.ProviderResponse, int, error) {
+		callCount++
+		if callCount == 1 {
+			return providerResponse([]externaldata.Item{{Key: keys[0], Value: "unavailable-value"}}, ""), http.StatusServiceUnavailable, nil
+		}
+		return providerResponse([]externaldata.Item{{Key: keys[0], Value: "current-value"}}, ""), http.StatusOK, nil
+	})
+
+	first := callExternalDataBuiltin(t, d, "key")
+	if first.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status code = %d, want %d", first.StatusCode, http.StatusServiceUnavailable)
+	}
+	if got, want := first.Responses, [][]interface{}{{"key", "unavailable-value"}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("responses = %#v, want %#v", got, want)
+	}
+
+	second := callExternalDataBuiltin(t, d, "key")
+	if second.StatusCode != http.StatusOK {
+		t.Fatalf("status code = %d, want %d", second.StatusCode, http.StatusOK)
+	}
+	if got, want := second.Responses, [][]interface{}{{"key", "current-value"}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("responses = %#v, want %#v", got, want)
+	}
+	if callCount != 2 {
+		t.Fatalf("provider called %d times, want 2", callCount)
+	}
+}
+
+func TestExternalDataBuiltinFiltersLiveItemsToCacheMisses(t *testing.T) {
+	callCount := 0
+	d := newExternalDataBuiltinTestDriver(t, func(_ context.Context, _ *unversioned.Provider, keys []string, _ *tls.Certificate) (*externaldata.ProviderResponse, int, error) {
+		callCount++
+		if got, want := keys, []string{"b"}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("provider keys = %#v, want %#v", got, want)
+		}
+		return providerResponse([]externaldata.Item{
+			{Key: "a", Value: "unsolicited-a"},
+			{Key: "b", Value: "live-b"},
+			{Key: "c", Value: "unsolicited-c"},
+		}, ""), http.StatusOK, nil
+	})
+	d.providerResponseCache.Upsert(
+		externaldata.CacheKey{ProviderName: "dummy-provider", Key: "a"},
+		externaldata.CacheValue{Received: time.Now().Unix(), Value: "cached-a", Idempotent: true},
+	)
+
+	first := callExternalDataBuiltin(t, d, "a", "b")
+	if got, want := first.Responses, [][]interface{}{{"a", "cached-a"}, {"b", "live-b"}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("responses = %#v, want %#v", got, want)
+	}
+
+	second := callExternalDataBuiltin(t, d, "b")
+	if got, want := second.Responses, [][]interface{}{{"b", "live-b"}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("responses = %#v, want %#v", got, want)
+	}
+	if callCount != 1 {
+		t.Fatalf("provider called %d times, want 1", callCount)
+	}
+}
+
+func TestExternalDataBuiltinDoesNotCacheDuplicateItems(t *testing.T) {
+	callCount := 0
+	d := newExternalDataBuiltinTestDriver(t, func(_ context.Context, _ *unversioned.Provider, keys []string, _ *tls.Certificate) (*externaldata.ProviderResponse, int, error) {
+		callCount++
+		if callCount == 1 {
+			return providerResponse([]externaldata.Item{
+				{Key: keys[0], Value: "first-value"},
+				{Key: keys[0], Value: "conflicting-value"},
+			}, ""), http.StatusOK, nil
+		}
+		return providerResponse([]externaldata.Item{{Key: keys[0], Value: "current-value"}}, ""), http.StatusOK, nil
+	})
+
+	first := callExternalDataBuiltin(t, d, "key")
+	if got, want := first.Responses, [][]interface{}{{"key", "first-value"}, {"key", "conflicting-value"}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("responses = %#v, want %#v", got, want)
+	}
+
+	second := callExternalDataBuiltin(t, d, "key")
+	if got, want := second.Responses, [][]interface{}{{"key", "current-value"}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("responses = %#v, want %#v", got, want)
 	}
 	if callCount != 2 {
 		t.Fatalf("provider called %d times, want 2", callCount)

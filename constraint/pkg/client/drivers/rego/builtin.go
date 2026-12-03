@@ -77,15 +77,27 @@ func externalDataBuiltin(d *Driver) func(bctx rego.BuiltinContext, regorequest *
 				return externaldata.HandleError(statusCode, err)
 			}
 
-			// update provider response cache if it is enabled
-			if d.providerResponseCache != nil && externaldataResponse.Response.SystemError == "" {
-				requestedKeys := make(map[string]struct{}, len(providerRequestKeys))
-				for _, key := range providerRequestKeys {
-					requestedKeys[key] = struct{}{}
-				}
+			requestedKeys := make(map[string]struct{}, len(providerRequestKeys))
+			for _, key := range providerRequestKeys {
+				requestedKeys[key] = struct{}{}
+			}
 
-				for _, item := range externaldataResponse.Response.Items {
-					if _, ok := requestedKeys[item.Key]; !ok {
+			responseItems := make([]externaldata.Item, 0, len(externaldataResponse.Response.Items))
+			responseItemCounts := make(map[string]int, len(providerRequestKeys))
+			for _, item := range externaldataResponse.Response.Items {
+				if _, ok := requestedKeys[item.Key]; !ok {
+					continue
+				}
+				responseItems = append(responseItems, item)
+				responseItemCounts[item.Key]++
+			}
+
+			// update provider response cache if it is enabled
+			if d.providerResponseCache != nil &&
+				statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices &&
+				externaldataResponse.Response.SystemError == "" {
+				for _, item := range responseItems {
+					if responseItemCounts[item.Key] != 1 {
 						continue
 					}
 					d.providerResponseCache.Upsert(
@@ -109,7 +121,7 @@ func externalDataBuiltin(d *Driver) func(bctx rego.BuiltinContext, regorequest *
 				prepareResponse.Idempotent = false
 			}
 
-			prepareResponse.Items = append(prepareResponse.Items, externaldataResponse.Response.Items...)
+			prepareResponse.Items = append(prepareResponse.Items, responseItems...)
 			prepareResponse.SystemError = externaldataResponse.Response.SystemError
 			providerResponseStatusCode = statusCode
 		}
