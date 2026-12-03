@@ -126,7 +126,7 @@ func TestExternalDataBuiltinDoesNotCacheDuplicateItems(t *testing.T) {
 		callCount++
 		if callCount == 1 {
 			return providerResponse([]externaldata.Item{
-				{Key: keys[0], Value: "first-value"},
+				{Key: keys[0], Error: "provider-error"},
 				{Key: keys[0], Value: "conflicting-value"},
 			}, ""), http.StatusOK, nil
 		}
@@ -134,7 +134,10 @@ func TestExternalDataBuiltinDoesNotCacheDuplicateItems(t *testing.T) {
 	})
 
 	first := callExternalDataBuiltin(t, d, "key")
-	if got, want := first.Responses, [][]interface{}{{"key", "first-value"}, {"key", "conflicting-value"}}; !reflect.DeepEqual(got, want) {
+	if got, want := first.Errors, [][]interface{}{{"key", "provider-error"}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("errors = %#v, want %#v", got, want)
+	}
+	if got, want := first.Responses, [][]interface{}{{"key", "conflicting-value"}}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("responses = %#v, want %#v", got, want)
 	}
 
