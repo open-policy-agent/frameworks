@@ -55,6 +55,7 @@ func externalDataBuiltin(d *Driver) func(bctx rego.BuiltinContext, regorequest *
 						Error: cachedResponse.Error,
 					},
 				)
+				providerResponseStatusCode = http.StatusOK
 
 				// we are taking conservative approach here, if any of the cached response is not idempotent
 				// we will mark the whole response as not idempotent
@@ -127,7 +128,7 @@ func externalDataBuiltin(d *Driver) func(bctx rego.BuiltinContext, regorequest *
 
 			// update provider response cache if it is enabled
 			if d.providerResponseCache != nil &&
-				statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices &&
+				statusCode == http.StatusOK &&
 				effectiveSystemError == "" {
 				for _, key := range requestedKeyOrder {
 					item, ok := cacheItems[key]

@@ -120,6 +120,32 @@ func TestExternalDataBuiltinDoesNotCacheUnsuccessfulResponses(t *testing.T) {
 	}
 }
 
+func TestExternalDataBuiltinDoesNotCacheNonOKSuccessResponses(t *testing.T) {
+	callCount := 0
+	d := newExternalDataBuiltinTestDriver(t, func(_ context.Context, _ *unversioned.Provider, keys []string, _ *tls.Certificate) (*externaldata.ProviderResponse, int, error) {
+		callCount++
+		if callCount == 1 {
+			return providerResponse([]externaldata.Item{{Key: keys[0], Value: "created-value"}}, ""), http.StatusCreated, nil
+		}
+		return providerResponse([]externaldata.Item{{Key: keys[0], Value: "current-value"}}, ""), http.StatusOK, nil
+	})
+
+	first := callExternalDataBuiltin(t, d, "key")
+	if first.StatusCode != http.StatusCreated {
+		t.Fatalf("status code = %d, want %d", first.StatusCode, http.StatusCreated)
+	}
+	second := callExternalDataBuiltin(t, d, "key")
+	if second.StatusCode != http.StatusOK {
+		t.Fatalf("status code = %d, want %d", second.StatusCode, http.StatusOK)
+	}
+	if got, want := second.Responses, [][]interface{}{{"key", "current-value"}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("responses = %#v, want %#v", got, want)
+	}
+	if callCount != 2 {
+		t.Fatalf("provider called %d times, want 2", callCount)
+	}
+}
+
 func TestExternalDataBuiltinFiltersLiveItemsToCacheMisses(t *testing.T) {
 	callCount := 0
 	d := newExternalDataBuiltinTestDriver(t, func(_ context.Context, _ *unversioned.Provider, keys []string, _ *tls.Certificate) (*externaldata.ProviderResponse, int, error) {
@@ -274,9 +300,15 @@ func TestExternalDataBuiltinCachesIdenticalItemsForRepeatedKeys(t *testing.T) {
 	if !reflect.DeepEqual(first.Responses, want) {
 		t.Fatalf("first responses = %#v, want %#v", first.Responses, want)
 	}
+	if first.StatusCode != http.StatusOK {
+		t.Fatalf("first status code = %d, want %d", first.StatusCode, http.StatusOK)
+	}
 	second := callExternalDataBuiltin(t, d, "key", "key")
 	if !reflect.DeepEqual(second.Responses, want) {
 		t.Fatalf("second responses = %#v, want %#v", second.Responses, want)
+	}
+	if second.StatusCode != http.StatusOK {
+		t.Fatalf("second status code = %d, want %d", second.StatusCode, http.StatusOK)
 	}
 	if callCount != 1 {
 		t.Fatalf("provider called %d times, want 1", callCount)
