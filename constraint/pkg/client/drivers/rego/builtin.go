@@ -12,8 +12,10 @@ import (
 )
 
 const (
-	providerResponseAPIVersion = "externaldata.gatekeeper.sh/v1beta1"
-	providerResponseKind       = "ProviderResponse"
+	providerResponseAPIVersion     = "externaldata.gatekeeper.sh/v1beta1"
+	providerResponseKind           = "ProviderResponse"
+	missingProviderResponseError   = "provider did not return a response for the requested key"
+	filteredProviderResponseErrors = "provider returned errors for unrequested keys"
 )
 
 func externalDataBuiltin(d *Driver) func(bctx rego.BuiltinContext, regorequest *ast.Term) (*ast.Term, error) {
@@ -91,11 +93,11 @@ func externalDataBuiltin(d *Driver) func(bctx rego.BuiltinContext, regorequest *
 			responseItemCounts := make(map[string]int, len(providerRequestKeys))
 			cacheItems := make(map[string]externaldata.Item, len(providerRequestKeys))
 			conflictingResponseKeys := make(map[string]struct{})
-			filteredError := ""
+			hasFilteredProviderError := false
 			for _, item := range externaldataResponse.Response.Items {
 				if _, ok := requestedKeyCounts[item.Key]; !ok {
-					if filteredError == "" && item.Error != "" {
-						filteredError = item.Error
+					if item.Error != "" {
+						hasFilteredProviderError = true
 					}
 					continue
 				}
@@ -109,10 +111,12 @@ func externalDataBuiltin(d *Driver) func(bctx rego.BuiltinContext, regorequest *
 				}
 			}
 
-			if filteredError != "" {
+			hasMissingResponses := false
+			if hasFilteredProviderError {
 				for _, key := range requestedKeyOrder {
-					if responseItemCounts[key] == 0 {
-						responseItems = append(responseItems, externaldata.Item{Key: key, Error: filteredError})
+					for range requestedKeyCounts[key] - responseItemCounts[key] {
+						responseItems = append(responseItems, externaldata.Item{Key: key, Error: missingProviderResponseError})
+						hasMissingResponses = true
 					}
 				}
 			}
@@ -152,6 +156,9 @@ func externalDataBuiltin(d *Driver) func(bctx rego.BuiltinContext, regorequest *
 
 			prepareResponse.Items = append(prepareResponse.Items, responseItems...)
 			prepareResponse.SystemError = externaldataResponse.Response.SystemError
+			if prepareResponse.SystemError == "" && hasMissingResponses {
+				prepareResponse.SystemError = filteredProviderResponseErrors
+			}
 			providerResponseStatusCode = statusCode
 		}
 
