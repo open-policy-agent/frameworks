@@ -120,11 +120,15 @@ func externalDataBuiltin(d *Driver) func(bctx rego.BuiltinContext, regorequest *
 					}
 				}
 			}
+			effectiveSystemError := externaldataResponse.Response.SystemError
+			if effectiveSystemError == "" && hasMissingResponses {
+				effectiveSystemError = filteredProviderResponseErrors
+			}
 
 			// update provider response cache if it is enabled
 			if d.providerResponseCache != nil &&
 				statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices &&
-				externaldataResponse.Response.SystemError == "" {
+				effectiveSystemError == "" {
 				for _, key := range requestedKeyOrder {
 					item, ok := cacheItems[key]
 					if !ok || responseItemCounts[key] != requestedKeyCounts[key] {
@@ -155,10 +159,7 @@ func externalDataBuiltin(d *Driver) func(bctx rego.BuiltinContext, regorequest *
 			}
 
 			prepareResponse.Items = append(prepareResponse.Items, responseItems...)
-			prepareResponse.SystemError = externaldataResponse.Response.SystemError
-			if prepareResponse.SystemError == "" && hasMissingResponses {
-				prepareResponse.SystemError = filteredProviderResponseErrors
-			}
+			prepareResponse.SystemError = effectiveSystemError
 			providerResponseStatusCode = statusCode
 		}
 

@@ -58,6 +58,38 @@ func TestExternalDataBuiltinDoesNotCacheSystemErrors(t *testing.T) {
 	}
 }
 
+func TestExternalDataBuiltinDoesNotCacheFilteredProviderErrors(t *testing.T) {
+	callCount := 0
+	d := newExternalDataBuiltinTestDriver(t, func(_ context.Context, _ *unversioned.Provider, keys []string, _ *tls.Certificate) (*externaldata.ProviderResponse, int, error) {
+		callCount++
+		if callCount == 1 {
+			if got, want := keys, []string{"a", "b"}; !reflect.DeepEqual(got, want) {
+				t.Fatalf("provider keys = %#v, want %#v", got, want)
+			}
+			return providerResponse([]externaldata.Item{
+				{Key: "a", Value: "stale-a"},
+				{Key: "wrong-key", Error: "provider-error"},
+			}, ""), http.StatusOK, nil
+		}
+		if got, want := keys, []string{"a"}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("provider keys = %#v, want %#v", got, want)
+		}
+		return providerResponse([]externaldata.Item{{Key: "a", Value: "current-a"}}, ""), http.StatusOK, nil
+	})
+
+	first := callExternalDataBuiltin(t, d, "a", "b")
+	if first.SystemError != filteredProviderResponseErrors {
+		t.Fatalf("system error = %q, want %q", first.SystemError, filteredProviderResponseErrors)
+	}
+	second := callExternalDataBuiltin(t, d, "a")
+	if got, want := second.Responses, [][]interface{}{{"a", "current-a"}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("responses = %#v, want %#v", got, want)
+	}
+	if callCount != 2 {
+		t.Fatalf("provider called %d times, want 2", callCount)
+	}
+}
+
 func TestExternalDataBuiltinDoesNotCacheUnsuccessfulResponses(t *testing.T) {
 	callCount := 0
 	d := newExternalDataBuiltinTestDriver(t, func(_ context.Context, _ *unversioned.Provider, keys []string, _ *tls.Certificate) (*externaldata.ProviderResponse, int, error) {
