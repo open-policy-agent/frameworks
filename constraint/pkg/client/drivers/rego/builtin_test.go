@@ -120,33 +120,133 @@ func TestExternalDataBuiltinFiltersLiveItemsToCacheMisses(t *testing.T) {
 	}
 }
 
-func TestExternalDataBuiltinDoesNotCacheDuplicateItems(t *testing.T) {
+func TestExternalDataBuiltinSurfacesFilteredProviderErrors(t *testing.T) {
+	tests := []struct {
+		name          string
+		keys          []string
+		setup         func(*Driver)
+		wantResponses [][]interface{}
+	}{
+		{
+			name:          "cache disabled",
+			keys:          []string{"b"},
+			wantResponses: [][]interface{}{},
+			setup: func(d *Driver) {
+				d.providerResponseCache = nil
+			},
+		},
+		{
+			name: "partial cache hit",
+			keys: []string{"a", "b"},
+			setup: func(d *Driver) {
+				d.providerResponseCache.Upsert(
+					externaldata.CacheKey{ProviderName: "dummy-provider", Key: "a"},
+					externaldata.CacheValue{Received: time.Now().Unix(), Value: "cached-a", Idempotent: true},
+				)
+			},
+			wantResponses: [][]interface{}{{"a", "cached-a"}},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newExternalDataBuiltinTestDriver(t, func(_ context.Context, _ *unversioned.Provider, _ []string, _ *tls.Certificate) (*externaldata.ProviderResponse, int, error) {
+				return providerResponse([]externaldata.Item{{Key: "wrong-key", Error: "provider-error"}}, ""), http.StatusOK, nil
+			})
+			tc.setup(d)
+
+			got := callExternalDataBuiltin(t, d, tc.keys...)
+			if !reflect.DeepEqual(got.Responses, tc.wantResponses) {
+				t.Fatalf("responses = %#v, want %#v", got.Responses, tc.wantResponses)
+			}
+			if want := [][]interface{}{{"b", "provider-error"}}; !reflect.DeepEqual(got.Errors, want) {
+				t.Fatalf("errors = %#v, want %#v", got.Errors, want)
+			}
+		})
+	}
+}
+
+func TestExternalDataBuiltinCachesIdenticalItemsForRepeatedKeys(t *testing.T) {
 	callCount := 0
 	d := newExternalDataBuiltinTestDriver(t, func(_ context.Context, _ *unversioned.Provider, keys []string, _ *tls.Certificate) (*externaldata.ProviderResponse, int, error) {
 		callCount++
-		if callCount == 1 {
-			return providerResponse([]externaldata.Item{
-				{Key: keys[0], Error: "provider-error"},
-				{Key: keys[0], Value: "conflicting-value"},
-			}, ""), http.StatusOK, nil
+		if got, want := keys, []string{"key", "key"}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("provider keys = %#v, want %#v", got, want)
 		}
-		return providerResponse([]externaldata.Item{{Key: keys[0], Value: "current-value"}}, ""), http.StatusOK, nil
+		return providerResponse([]externaldata.Item{
+			{Key: "key", Value: "value"},
+			{Key: "key", Value: "value"},
+		}, ""), http.StatusOK, nil
 	})
 
-	first := callExternalDataBuiltin(t, d, "key")
-	if got, want := first.Errors, [][]interface{}{{"key", "provider-error"}}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("errors = %#v, want %#v", got, want)
+	want := [][]interface{}{{"key", "value"}, {"key", "value"}}
+	first := callExternalDataBuiltin(t, d, "key", "key")
+	if !reflect.DeepEqual(first.Responses, want) {
+		t.Fatalf("first responses = %#v, want %#v", first.Responses, want)
 	}
-	if got, want := first.Responses, [][]interface{}{{"key", "conflicting-value"}}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("responses = %#v, want %#v", got, want)
+	second := callExternalDataBuiltin(t, d, "key", "key")
+	if !reflect.DeepEqual(second.Responses, want) {
+		t.Fatalf("second responses = %#v, want %#v", second.Responses, want)
+	}
+	if callCount != 1 {
+		t.Fatalf("provider called %d times, want 1", callCount)
+	}
+}
+
+func TestExternalDataBuiltinDoesNotCacheConflictingItems(t *testing.T) {
+	tests := []struct {
+		name          string
+		items         []externaldata.Item
+		wantResponses [][]interface{}
+		wantErrors    [][]interface{}
+	}{
+		{
+			name: "values",
+			items: []externaldata.Item{
+				{Key: "key", Value: "first-value"},
+				{Key: "key", Value: "second-value"},
+			},
+			wantResponses: [][]interface{}{{"key", "first-value"}, {"key", "second-value"}},
+			wantErrors:    [][]interface{}{},
+		},
+		{
+			name: "error and value",
+			items: []externaldata.Item{
+				{Key: "key", Error: "provider-error"},
+				{Key: "key", Value: "conflicting-value"},
+			},
+			wantResponses: [][]interface{}{{"key", "conflicting-value"}},
+			wantErrors:    [][]interface{}{{"key", "provider-error"}},
+		},
 	}
 
-	second := callExternalDataBuiltin(t, d, "key")
-	if got, want := second.Responses, [][]interface{}{{"key", "current-value"}}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("responses = %#v, want %#v", got, want)
-	}
-	if callCount != 2 {
-		t.Fatalf("provider called %d times, want 2", callCount)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			callCount := 0
+			d := newExternalDataBuiltinTestDriver(t, func(_ context.Context, _ *unversioned.Provider, keys []string, _ *tls.Certificate) (*externaldata.ProviderResponse, int, error) {
+				callCount++
+				if callCount == 1 {
+					return providerResponse(tc.items, ""), http.StatusOK, nil
+				}
+				return providerResponse([]externaldata.Item{{Key: keys[0], Value: "current-value"}}, ""), http.StatusOK, nil
+			})
+
+			first := callExternalDataBuiltin(t, d, "key")
+			if !reflect.DeepEqual(first.Responses, tc.wantResponses) {
+				t.Fatalf("responses = %#v, want %#v", first.Responses, tc.wantResponses)
+			}
+			if !reflect.DeepEqual(first.Errors, tc.wantErrors) {
+				t.Fatalf("errors = %#v, want %#v", first.Errors, tc.wantErrors)
+			}
+
+			second := callExternalDataBuiltin(t, d, "key")
+			if got, want := second.Responses, [][]interface{}{{"key", "current-value"}}; !reflect.DeepEqual(got, want) {
+				t.Fatalf("responses = %#v, want %#v", got, want)
+			}
+			if callCount != 2 {
+				t.Fatalf("provider called %d times, want 2", callCount)
+			}
+		})
 	}
 }
 

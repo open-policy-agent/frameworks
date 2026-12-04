@@ -2,6 +2,7 @@ package rego
 
 import (
 	"net/http"
+	"reflect"
 	"time"
 
 	"github.com/open-policy-agent/opa/v1/ast"
@@ -77,33 +78,61 @@ func externalDataBuiltin(d *Driver) func(bctx rego.BuiltinContext, regorequest *
 				return externaldata.HandleError(statusCode, err)
 			}
 
-			requestedKeys := make(map[string]struct{}, len(providerRequestKeys))
+			requestedKeyCounts := make(map[string]int, len(providerRequestKeys))
+			requestedKeyOrder := make([]string, 0, len(providerRequestKeys))
 			for _, key := range providerRequestKeys {
-				requestedKeys[key] = struct{}{}
+				if requestedKeyCounts[key] == 0 {
+					requestedKeyOrder = append(requestedKeyOrder, key)
+				}
+				requestedKeyCounts[key]++
 			}
 
 			responseItems := make([]externaldata.Item, 0, len(externaldataResponse.Response.Items))
 			responseItemCounts := make(map[string]int, len(providerRequestKeys))
+			cacheItems := make(map[string]externaldata.Item, len(providerRequestKeys))
+			conflictingResponseKeys := make(map[string]struct{})
+			filteredError := ""
 			for _, item := range externaldataResponse.Response.Items {
-				if _, ok := requestedKeys[item.Key]; !ok {
+				if _, ok := requestedKeyCounts[item.Key]; !ok {
+					if filteredError == "" && item.Error != "" {
+						filteredError = item.Error
+					}
 					continue
 				}
 				responseItems = append(responseItems, item)
 				responseItemCounts[item.Key]++
+				cacheItem, ok := cacheItems[item.Key]
+				if !ok {
+					cacheItems[item.Key] = item
+				} else if !reflect.DeepEqual(cacheItem, item) {
+					conflictingResponseKeys[item.Key] = struct{}{}
+				}
+			}
+
+			if filteredError != "" {
+				for _, key := range requestedKeyOrder {
+					if responseItemCounts[key] == 0 {
+						responseItems = append(responseItems, externaldata.Item{Key: key, Error: filteredError})
+					}
+				}
 			}
 
 			// update provider response cache if it is enabled
 			if d.providerResponseCache != nil &&
 				statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices &&
 				externaldataResponse.Response.SystemError == "" {
-				for _, item := range responseItems {
-					if responseItemCounts[item.Key] != 1 {
+				for _, key := range requestedKeyOrder {
+					item, ok := cacheItems[key]
+					if !ok || responseItemCounts[key] != requestedKeyCounts[key] {
+						continue
+					}
+					if _, conflicting := conflictingResponseKeys[key]; conflicting {
 						continue
 					}
 					d.providerResponseCache.Upsert(
 						externaldata.CacheKey{
 							ProviderName: regoReq.ProviderName,
-							Key:          item.Key,
+							Key:          key,
 						},
 						externaldata.CacheValue{
 							Received:   time.Now().Unix(),
