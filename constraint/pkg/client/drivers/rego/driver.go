@@ -119,8 +119,14 @@ func (d *Driver) AddTemplate(ctx context.Context, templ *templates.ConstraintTem
 	d.mtx.Lock()
 	defer d.mtx.Unlock()
 
+	err := d.compilers.addTemplate(templ, d.printEnabled, func(target string, compiler *ast.Compiler) (rego.PreparedEvalQuery, error) {
+		return d.prepare(ctx, compiler, target, "data.hooks.violation[result]")
+	})
+	if err != nil {
+		return err
+	}
 	d.targets[kind] = targets
-	return d.compilers.addTemplate(templ, d.printEnabled)
+	return nil
 }
 
 // RemoveTemplate removes all Compilers and Constraints for templ.
@@ -146,7 +152,7 @@ func (d *Driver) RemoveTemplate(ctx context.Context, templ *templates.Constraint
 // be evaluated against Constraint if the Constraint's key is passed.
 func (d *Driver) AddConstraint(ctx context.Context, constraint *unstructured.Unstructured) error {
 	// Note that this discards "status" as we only copy spec.parameters.
-	params, _, err := unstructured.NestedFieldNoCopy(constraint.Object, "spec", "parameters")
+	params, _, err := unstructured.NestedFieldCopy(constraint.Object, "spec", "parameters")
 	if err != nil {
 		return fmt.Errorf("%w: %v", constraints.ErrInvalidConstraint, err)
 	}
@@ -197,34 +203,17 @@ func (d *Driver) RemoveData(ctx context.Context, target string, path storage.Pat
 	return d.storage.removeData(ctx, target, path)
 }
 
-// eval runs a query against compiler.
-// path is the path to evaluate.
-// input is the already-parsed Rego Value to use as input.
-// Returns the Rego results, the trace if requested, or an error if there was
-// a problem executing the query.
-func (d *Driver) eval(ctx context.Context, compiler *ast.Compiler, target string, path []string, input ast.Value, opts ...reviews.ReviewOpt) (rego.ResultSet, *string, error) {
-	cfg := &reviews.ReviewCfg{}
-	for _, opt := range opts {
-		opt(cfg)
-	}
-
-	queryPath := strings.Builder{}
-	queryPath.WriteString("data")
-	for _, p := range path {
-		queryPath.WriteString(".")
-		queryPath.WriteString(p)
-	}
-
+// prepare binds the target store and driver-local builtins, never request state.
+func (d *Driver) prepare(ctx context.Context, compiler *ast.Compiler, target, query string) (rego.PreparedEvalQuery, error) {
 	store, err := d.storage.getStorage(ctx, target)
 	if err != nil {
-		return nil, nil, err
+		return rego.PreparedEvalQuery{}, err
 	}
 
 	args := []func(*rego.Rego){
 		rego.Compiler(compiler),
 		rego.Store(store),
-		rego.ParsedInput(input),
-		rego.Query(queryPath.String()),
+		rego.Query(query),
 		rego.EnablePrintStatements(d.printEnabled),
 		rego.PrintHook(d.printHook),
 		rego.SetRegoVersion(ast.RegoV0),
@@ -233,22 +222,29 @@ func (d *Driver) eval(ctx context.Context, compiler *ast.Compiler, target string
 		args = append(args, d.externalDataFunc)
 	}
 
+	return rego.New(args...).PrepareForEval(ctx)
+}
+
+// eval is for ad hoc storage queries used by Dump and tests.
+func (d *Driver) eval(ctx context.Context, compiler *ast.Compiler, target string, path []string, input ast.Value) (rego.ResultSet, *string, error) {
+	query, err := d.prepare(ctx, compiler, target, strings.Join(append([]string{"data"}, path...), "."))
+	if err != nil {
+		return nil, nil, err
+	}
+	defer query.Close()
+	return evalQuery(ctx, query, input, d.traceEnabled)
+}
+
+func evalQuery(ctx context.Context, query rego.PreparedEvalQuery, input ast.Value, trace bool) (rego.ResultSet, *string, error) {
+	if !trace {
+		res, err := query.Eval(ctx, rego.EvalParsedInput(input))
+		return res, nil, err
+	}
 	buf := topdown.NewBufferTracer()
-	if d.traceEnabled || cfg.TracingEnabled {
-		args = append(args, rego.QueryTracer(buf))
-	}
-
-	r := rego.New(args...)
-	res, err := r.Eval(ctx)
-
-	var t *string
-	if d.traceEnabled || cfg.TracingEnabled {
-		b := &bytes.Buffer{}
-		topdown.PrettyTrace(b, *buf)
-		t = ptr.To[string](b.String())
-	}
-
-	return res, t, err
+	res, err := query.Eval(ctx, rego.EvalParsedInput(input), rego.EvalQueryTracer(buf))
+	b := &bytes.Buffer{}
+	topdown.PrettyTrace(b, *buf)
+	return res, ptr.To(b.String()), err
 }
 
 // Query evaluates constraints against the given review object and returns the results.
@@ -261,7 +257,6 @@ func (d *Driver) Query(ctx context.Context, target string, constraints []*unstru
 
 	traceBuilder := strings.Builder{}
 	constraintsMap := drivers.KeyMap(constraints)
-	path := []string{"hooks", "violation[result]"}
 
 	var results []*types.Result
 
@@ -304,7 +299,7 @@ func (d *Driver) Query(ctx context.Context, target string, constraints []*unstru
 			return nil, err
 		}
 
-		resultSet, trace, err := d.eval(ctx, compiler, target, path, parsedInput, opts...)
+		resultSet, trace, err := evalQuery(ctx, compiler.query, parsedInput, d.traceEnabled || cfg.TracingEnabled)
 		evalEndTime := time.Since(evalStartTime)
 		if err != nil {
 			resultSet = make(rego.ResultSet, 0, len(kindConstraints))

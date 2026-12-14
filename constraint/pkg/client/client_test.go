@@ -2273,3 +2273,62 @@ func TestClient_RemoveData_NilCache(t *testing.T) {
 		t.Fatalf("got RemoveData() error = %v, want nil", err)
 	}
 }
+
+func TestCacheablePolicyRevision(t *testing.T) {
+	d, err := rego.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := client.NewClient(client.Targets(&handlertest.Handler{}), client.Driver(d), client.EnforcementPoints("audit"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	tmpl := cts.New()
+	constraint := cts.MakeConstraint(t, cts.MockTemplate, "example")
+	check := func(want bool) uint64 {
+		t.Helper()
+		rev, ok := c.CacheablePolicyRevision()
+		if ok != want || (ok && !c.PolicyRevisionCurrent(rev)) {
+			t.Fatalf("revision %d, cacheable %v, want %v", rev, ok, want)
+		}
+		return rev
+	}
+	first := check(true)
+	if _, err := c.AddTemplate(ctx, tmpl); err != nil {
+		t.Fatal(err)
+	}
+	second := check(true)
+	if _, err := c.AddConstraint(ctx, constraint); err != nil {
+		t.Fatal(err)
+	}
+	third := check(true)
+	if first == second || second == third || c.PolicyRevisionCurrent(second) {
+		t.Fatal("policy change didn't invalidate revision")
+	}
+	constraint.Object["status"] = map[string]any{"auditTimestamp": "test"}
+	if _, err := c.AddConstraint(ctx, constraint); err != nil {
+		t.Fatal(err)
+	}
+	if !c.PolicyRevisionCurrent(third) {
+		t.Fatal("status-only update invalidated revision")
+	}
+	tmpl.Spec.Targets[0] = cts.Target(handlertest.TargetName, "package foo\n"+`violation[{"msg":"fail"}] { time.now_ns() > 0 }`)
+	if _, err := c.AddTemplate(ctx, tmpl); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	if c.PolicyRevisionCurrent(third) {
+		t.Fatal("template change didn't invalidate revision")
+	}
+	if _, err := c.RemoveConstraint(ctx, constraint); err != nil {
+		t.Fatal(err)
+	}
+	last := check(true)
+	if _, err := c.RemoveTemplate(ctx, tmpl); err != nil {
+		t.Fatal(err)
+	}
+	if c.PolicyRevisionCurrent(last) {
+		t.Fatal("template removal didn't invalidate revision")
+	}
+}

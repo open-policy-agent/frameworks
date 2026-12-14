@@ -60,6 +60,10 @@ type Client struct {
 	// mtx guards reading and writing data outside of Driver.
 	mtx sync.RWMutex
 
+	// policyRevision changes under mtx before each policy mutation, including
+	// partial driver updates. Status-only reconciliations leave it unchanged.
+	policyRevision uint64
+
 	// templates is a map from a Template's name to its entry.
 	templates map[string]*templateClient
 
@@ -194,6 +198,7 @@ func (c *Client) AddTemplate(ctx context.Context, templ *templates.ConstraintTem
 	// TODO: because different targets may have different code sets,
 	// the driver should be told which targets to load code for.
 	// this is moot right now, since templates only have one target
+	c.policyRevision++
 	if err := driver.AddTemplate(ctx, templ); err != nil {
 		return resp, err
 	}
@@ -288,6 +293,7 @@ func (c *Client) RemoveTemplate(ctx context.Context, templ *templates.Constraint
 		return resp, nil
 	}
 
+	c.policyRevision++
 	template := cached.getTemplate()
 
 	// remove the template from all active drivers
@@ -380,6 +386,7 @@ func (c *Client) AddConstraint(ctx context.Context, constraint *unstructured.Uns
 	}
 
 	if changed {
+		c.policyRevision++
 		err = driver.AddConstraint(ctx, constraintWithDefaults)
 		if err != nil {
 			return resp, err
@@ -415,6 +422,7 @@ func (c *Client) RemoveConstraint(ctx context.Context, constraint *unstructured.
 		return resp, nil
 	}
 
+	c.policyRevision++
 	// Remove the constraint from all active drivers
 	// in case we are in the middle of a botched update
 	for driverN := range cached.activeDrivers {
@@ -636,6 +644,42 @@ func (c *Client) RemoveData(ctx context.Context, data interface{}) (*types.Respo
 
 func (c *Client) actionKey(constraint *unstructured.Unstructured) string {
 	return fmt.Sprintf("%s.%s", constraint.GetKind(), constraint.GetName())
+}
+
+// CacheablePolicyRevision returns a process-local policy revision and whether
+// all active drivers can reuse successful results with identical inputs.
+// Callers must also account for target-specific inputs such as namespaces.
+// A driver with queries that depend on replicated data must decline reuse.
+func (c *Client) CacheablePolicyRevision() (uint64, bool) {
+	c.mtx.RLock()
+	defer c.mtx.RUnlock()
+	for _, t := range c.templates {
+		if len(t.constraints) == 0 {
+			continue
+		}
+		if len(t.activeDrivers) != 1 || t.needsConstraintReplay || t.template == nil {
+			return 0, false
+		}
+		driver, ok := c.drivers[c.driverForTemplate(t.template)].(interface {
+			IsQueryCacheable(target, kind string) bool
+		})
+		if !ok {
+			return 0, false
+		}
+		for _, target := range t.targets {
+			if !driver.IsQueryCacheable(target.GetName(), t.template.Spec.CRD.Spec.Names.Kind) {
+				return 0, false
+			}
+		}
+	}
+	return c.policyRevision, true
+}
+
+// PolicyRevisionCurrent checks a revision against the same lock as Review.
+func (c *Client) PolicyRevisionCurrent(revision uint64) bool {
+	c.mtx.RLock()
+	defer c.mtx.RUnlock()
+	return c.policyRevision == revision
 }
 
 // Review makes sure the provided object satisfies constraints applicable for specific enforcement points.
