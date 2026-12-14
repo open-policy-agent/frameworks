@@ -648,6 +648,7 @@ func (c *Client) actionKey(constraint *unstructured.Unstructured) string {
 
 // CacheablePolicyRevision returns a process-local policy revision and whether
 // all active drivers can reuse successful results with identical inputs.
+// The revision is valid even when results cannot be reused.
 // Callers must also account for target-specific inputs such as namespaces.
 // A driver with queries that depend on replicated data must decline reuse.
 func (c *Client) CacheablePolicyRevision() (uint64, bool) {
@@ -658,17 +659,17 @@ func (c *Client) CacheablePolicyRevision() (uint64, bool) {
 			continue
 		}
 		if len(t.activeDrivers) != 1 || t.needsConstraintReplay || t.template == nil {
-			return 0, false
+			return c.policyRevision, false
 		}
 		driver, ok := c.drivers[c.driverForTemplate(t.template)].(interface {
 			IsQueryCacheable(target, kind string) bool
 		})
 		if !ok {
-			return 0, false
+			return c.policyRevision, false
 		}
 		for _, target := range t.targets {
 			if !driver.IsQueryCacheable(target.GetName(), t.template.Spec.CRD.Spec.Names.Kind) {
-				return 0, false
+				return c.policyRevision, false
 			}
 		}
 	}

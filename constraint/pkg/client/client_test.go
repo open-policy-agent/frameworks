@@ -2289,7 +2289,7 @@ func TestCacheablePolicyRevision(t *testing.T) {
 	check := func(want bool) uint64 {
 		t.Helper()
 		rev, ok := c.CacheablePolicyRevision()
-		if ok != want || (ok && !c.PolicyRevisionCurrent(rev)) {
+		if ok != want || !c.PolicyRevisionCurrent(rev) {
 			t.Fatalf("revision %d, cacheable %v, want %v", rev, ok, want)
 		}
 		return rev
