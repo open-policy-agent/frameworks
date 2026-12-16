@@ -80,6 +80,12 @@ func externalDataBuiltin(d *Driver) func(bctx rego.BuiltinContext, regorequest *
 			// update provider response cache if it is enabled
 			if d.providerResponseCache != nil {
 				for _, item := range externaldataResponse.Response.Items {
+					// per-key errors are often transient, so they are not cached and the next
+					// lookup asks the provider again. Only missing or stale keys reach the
+					// provider, so any existing entry for this key is already stale.
+					if item.Error != "" {
+						continue
+					}
 					d.providerResponseCache.Upsert(
 						externaldata.CacheKey{
 							ProviderName: regoReq.ProviderName,
