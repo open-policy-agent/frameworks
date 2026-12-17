@@ -12,8 +12,11 @@ type matchKey struct {
 }
 
 type (
-	matchIndex  map[matchKey]map[string]matchBucket
-	matchBucket map[*constraintClient]*templateClient
+	matchIndex      map[matchKey]attributeGroups
+	attributeGroups map[matchAttribute]matchPartitions
+	matchAttribute  struct{ key, value string }
+	matchPartitions map[string]matchBucket
+	matchBucket     map[*constraintClient]*templateClient
 )
 
 func (b matchBucket) visit(fn func(*templateClient, *constraintClient)) {
@@ -38,6 +41,12 @@ func (c *Client) updateIndex(cc *constraintClient, template *templateClient) {
 		if len(keys) == 0 || slices.Contains(keys, "") {
 			keys = []string{""}
 		}
+		var attr matchAttribute
+		if a, ok := indexer.(handler.ReviewAttributeIndexer); ok {
+			if key, value := a.MatcherAttribute(matcher); key != "" {
+				attr = matchAttribute{key, value}
+			}
+		}
 		var names []string
 		switch p := indexer.(type) {
 		case handler.MultiReviewPartitioner:
@@ -52,7 +61,8 @@ func (c *Client) updateIndex(cc *constraintClient, template *templateClient) {
 		}
 		for _, key := range keys {
 			k := matchKey{target, key}
-			partitions := c.index[k]
+			groups := c.index[k]
+			partitions := groups[attr]
 			for _, partition := range names {
 				bucket := partitions[partition]
 				if template == nil {
@@ -61,13 +71,20 @@ func (c *Client) updateIndex(cc *constraintClient, template *templateClient) {
 						delete(partitions, partition)
 					}
 					if len(partitions) == 0 {
-						delete(c.index, k)
+						delete(groups, attr)
+						if len(groups) == 0 {
+							delete(c.index, k)
+						}
 					}
 					continue
 				}
 				if partitions == nil {
-					partitions = make(map[string]matchBucket)
-					c.index[k] = partitions
+					if groups == nil {
+						groups = make(attributeGroups)
+						c.index[k] = groups
+					}
+					partitions = make(matchPartitions)
+					groups[attr] = partitions
 				}
 				if bucket == nil {
 					bucket = make(matchBucket)
@@ -88,28 +105,18 @@ func (c *Client) visitCandidates(target string, review any, visit func(*template
 			}
 			for _, k := range [...]string{"", key} {
 				bucketKey := matchKey{target, k}
-				partitions := c.index[bucketKey]
-				if partition == "" {
-					if len(partitions) == 1 {
-						for _, bucket := range partitions {
-							bucket.visit(visit)
-						}
-						continue
-					}
-					// A matcher indexed in several partitions must run only once.
-					seen := make(map[*constraintClient]struct{})
-					for _, bucket := range partitions {
-						for cc, tmpl := range bucket {
-							if _, ok := seen[cc]; !ok {
-								seen[cc] = struct{}{}
-								visit(tmpl, cc)
-							}
-						}
-					}
-				} else {
-					c.filterCandidates(bucketKey, partition, partitions[""], review).visit(visit)
-					partitions[partition].visit(visit)
+				groups := c.index[bucketKey]
+				if len(groups) == 0 {
+					continue
 				}
+				groups.visit(indexer, review, func(attr matchAttribute, partitions matchPartitions) {
+					if partition == "" {
+						partitions.visitAll(visit)
+						return
+					}
+					c.filterCandidates(bucketKey, attr, partition, partitions[""], review).visit(visit)
+					partitions[partition].visit(visit)
+				})
 			}
 			return
 		}
@@ -121,15 +128,81 @@ func (c *Client) visitCandidates(target string, review any, visit func(*template
 	}
 }
 
+// Each matcher belongs to just one group. Probe both versions, visiting a
+// shared value once. Unrestricted matchers always participate.
+func (groups attributeGroups) visit(indexer handler.ReviewIndexer, review any, visit func(matchAttribute, matchPartitions)) {
+	if plain := groups[matchAttribute{}]; plain != nil {
+		visit(matchAttribute{}, plain)
+		if len(groups) == 1 {
+			return
+		}
+	}
+	var current, previous map[string]string
+	a, ok := indexer.(handler.ReviewAttributeIndexer)
+	if ok {
+		current, previous, ok = a.ReviewAttributes(review)
+	}
+	// Scan the smaller side. A large review with only one indexed rule
+	// should not require a lookup for every attribute on the object.
+	if !ok || len(groups) <= len(current)+len(previous) {
+		for attr, parts := range groups {
+			if attr.key != "" && (!ok || attr.present(current) || attr.present(previous)) {
+				visit(attr, parts)
+			}
+		}
+		return
+	}
+	for k, v := range current {
+		attr := matchAttribute{k, v}
+		if parts := groups[attr]; k != "" && parts != nil {
+			visit(attr, parts)
+		}
+	}
+	for k, v := range previous {
+		if now, exists := current[k]; exists && now == v {
+			continue
+		}
+		attr := matchAttribute{k, v}
+		if parts := groups[attr]; k != "" && parts != nil {
+			visit(attr, parts)
+		}
+	}
+}
+
+func (a matchAttribute) present(attributes map[string]string) bool {
+	value, found := attributes[a.key]
+	return found && value == a.value
+}
+
+func (p matchPartitions) visitAll(visit func(*templateClient, *constraintClient)) {
+	if len(p) == 1 {
+		for _, bucket := range p {
+			bucket.visit(visit)
+		}
+		return
+	}
+	// A matcher indexed in several partitions must run only once.
+	seen := make(map[*constraintClient]struct{})
+	for _, bucket := range p {
+		for cc, tmpl := range bucket {
+			if _, ok := seen[cc]; !ok {
+				seen[cc] = struct{}{}
+				visit(tmpl, cc)
+			}
+		}
+	}
+}
+
 type candidateKey struct {
 	bucket              matchKey
+	attribute           matchAttribute
 	partition, selector string
 }
 
 // The client read lock pins the index while concurrent reviews populate
 // the LRU. Cache only small candidate sets, never reviews or decisions.
 // A nil bucket records that it was cheaper to use the original index.
-func (c *Client) filterCandidates(key matchKey, partition string, bucket matchBucket, review any) matchBucket {
+func (c *Client) filterCandidates(key matchKey, attr matchAttribute, partition string, bucket matchBucket, review any) matchBucket {
 	const maxCandidates = 64
 	if len(bucket) <= maxCandidates {
 		return bucket
@@ -139,10 +212,10 @@ func (c *Client) filterCandidates(key matchKey, partition string, bucket matchBu
 		return bucket
 	}
 	selector := filter.CandidateKey(review)
-	if selector == "" || len(selector)+len(partition)+len(key.key)+len(key.target) > 4096 {
+	if selector == "" || len(attr.key)+len(attr.value)+len(selector)+len(partition)+len(key.key)+len(key.target) > 4096 {
 		return bucket
 	}
-	k := candidateKey{key, partition, selector}
+	k := candidateKey{key, attr, partition, selector}
 	if value, ok := c.candidates.Get(k); ok {
 		if cached, ok := value.(matchBucket); ok && cached != nil {
 			return cached

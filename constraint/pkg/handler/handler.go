@@ -92,3 +92,16 @@ type ReviewCandidateFilter interface {
 	CandidateKey(review any) string
 	MayMatch(matcher constraints.Matcher, review any) bool
 }
+
+// ReviewAttributeIndexer optionally narrows a ReviewIndexer's candidates
+// by one required key/value pair per matcher. An empty key leaves the matcher
+// unrestricted. The pair must be stable for the lifetime of the matcher.
+//
+// ReviewAttributes returns read-only snapshots for both sides of a change.
+// A matcher whose pair is absent from both must neither match nor return an
+// error. A nil map represents no attributes. Return ok=false if the
+// attributes are unknown, so the client visits all attribute groups.
+type ReviewAttributeIndexer interface {
+	MatcherAttribute(matcher constraints.Matcher) (key, value string)
+	ReviewAttributes(review any) (current, previous map[string]string, ok bool)
+}

@@ -281,3 +281,98 @@ func TestCandidateCacheLifecycle(t *testing.T) {
 	}
 	check("ns-1", true)
 }
+
+// In this fixture each matcher named attr-* requires the corresponding
+// value of the team attribute, in addition to its kind and partition.
+type attributeHandler struct {
+	partitionedHandler
+	values            map[constraints.Matcher]string
+	current, previous map[string]string
+	unknown           bool
+}
+
+func (h *attributeHandler) ToMatcher(c *unstructured.Unstructured) (constraints.Matcher, error) {
+	m, err := h.indexedHandler.ToMatcher(c)
+	if value, ok := strings.CutPrefix(c.GetName(), "attr-"); ok {
+		h.values[m] = value
+	}
+	return m, err
+}
+
+func (h *attributeHandler) MatcherAttribute(m constraints.Matcher) (string, string) {
+	if v, ok := h.values[m]; ok {
+		return "team", v
+	}
+	return "", ""
+}
+
+func (h *attributeHandler) ReviewAttributes(any) (map[string]string, map[string]string, bool) {
+	return h.current, h.previous, !h.unknown
+}
+
+func TestReviewAttributes(t *testing.T) {
+	h := &attributeHandler{values: make(map[constraints.Matcher]string)}
+	d, err := rego.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := client.NewClient(client.Targets(h), client.Driver(d), client.EnforcementPoints("audit"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	tmpl := cts.New()
+	if _, err := c.AddTemplate(ctx, tmpl); err != nil {
+		t.Fatal(err)
+	}
+	add := func(name, selector string) {
+		t.Helper()
+		if _, err := c.AddConstraint(ctx, cts.MakeConstraint(t, cts.MockTemplate, name, cts.MatchNamespace(selector))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(ns string, want ...string) {
+		t.Helper()
+		h.visits = 0
+		resp, err := c.Review(ctx, &indexedReview{key: "pod", partition: ns})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, r := range resp.Results() {
+			got = append(got, r.Constraint.GetName())
+		}
+		slices.Sort(got)
+		if !slices.Equal(got, want) || h.visits != len(want) {
+			t.Fatalf("got %v in %d visits, want %v once each", got, h.visits, want)
+		}
+	}
+	add("all", "")
+	add("attr-red", "pod/east,west")
+	add("attr-blue", "pod/east")
+	add("attr-green", "pod")
+	add("attr-yellow", "")
+	check("east", "all")
+	h.current = map[string]string{"team": "red"}
+	check("east", "all", "attr-red")
+	h.previous = h.current
+	check("", "all", "attr-red")
+	h.previous = map[string]string{"team": "blue"}
+	check("east", "all", "attr-blue", "attr-red")
+	check("west", "all", "attr-red")
+	h.current = map[string]string{"team": "yellow", "x": "", "y": "", "z": ""}
+	check("east", "all", "attr-blue", "attr-yellow")
+	h.unknown = true
+	check("east", "all", "attr-blue", "attr-green", "attr-red", "attr-yellow")
+	h.unknown = false
+	add("attr-blue", "pod/west")
+	check("east", "all", "attr-yellow")
+	if _, err := c.RemoveConstraint(ctx, cts.MakeConstraint(t, cts.MockTemplate, "attr-yellow")); err != nil {
+		t.Fatal(err)
+	}
+	check("west", "all", "attr-blue")
+	if _, err := c.RemoveTemplate(ctx, tmpl); err != nil {
+		t.Fatal(err)
+	}
+	check("east")
+}
