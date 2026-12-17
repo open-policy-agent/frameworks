@@ -50,9 +50,11 @@ func pureCall(ref ast.Ref) bool {
 	if localRef(ref) {
 		return true
 	}
+	// Exclude sprintf. OPA passes large integers to fmt as *big.Int,
+	// so %p can produce a different string on each evaluation.
 	switch ref.String() {
 	case "eq", "equal", "neq", "gt", "gte", "lt", "lte", "internal.member_2", "internal.member_3",
-		"count", "contains", "startswith", "endswith", "lower", "upper", "split", "concat", "sprintf",
+		"count", "contains", "startswith", "endswith", "lower", "upper", "split", "concat",
 		"object.get", "object.keys", "is_null", "is_boolean", "is_number", "is_string", "is_array", "is_object", "is_set",
 		"plus", "minus", "mul", "div", "rem", "regex.match", "re_match", "any", "or", "and",
 		"to_number", "replace", "substring", "trim", "trim_suffix", "strings.any_prefix_match", "strings.any_suffix_match":

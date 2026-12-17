@@ -64,7 +64,9 @@ func TestQueryCacheable(t *testing.T) {
 		{"clock", "time.now_ns() > 0", false},
 		{"random", `rand.intn("x", 5) > 0`, false},
 		{"referential", "data.inventory.cluster", false},
-		{"nested", `contains(sprintf("%v",[time.now_ns()]),"1")`, false},
+		{"sprintf pointer", `startswith(sprintf("%p", [18446744073709551616]), "0x")`, false},
+		{"sprintf dynamic format", `sprintf(input.review.format, [18446744073709551616]) == input.review.value`, false},
+		{"nested", `count([time.now_ns()]) == 1`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := newIsolationDriver(t, "package foo\n"+`violation[{"msg":"fail"}] { `+tc.condition+" }", nil)
