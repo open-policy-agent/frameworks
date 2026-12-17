@@ -28,15 +28,17 @@ type templateClient struct {
 	// constraints are all currently-known Constraints for this Template.
 	constraints map[string]*constraintClient
 
+	// pendingWrites tracks cached constraints the driver has not acknowledged.
+	// GetConstraint must not let a reconciler mistake these for completed writes.
+	pendingWrites map[string]bool
+
 	// crd is a cache of the generated CustomResourceDefinition generated from
 	// this Template. This is used to validate incoming Constraints before adding
 	// them.
 	crd *apiextensions.CustomResourceDefinition
 
-	// if, for some reason, there was an error adding a pre-cached constraint after
-	// a driver switch, AddTemplate returns an error. We should preserve that state
-	// so that we know a constraint replay should be attempted the next time AddTemplate
-	// is called.
+	// A driver switch or an interrupted template removal can leave the driver
+	// missing constraint parameters. Only a complete replay clears this flag.
 	needsConstraintReplay bool
 
 	// activeDrivers keeps track of drivers that are in an ambiguous state due to a failed
@@ -48,6 +50,7 @@ func newTemplateClient() *templateClient {
 	return &templateClient{
 		constraints:   make(map[string]*constraintClient),
 		activeDrivers: make(map[string]bool),
+		pendingWrites: make(map[string]bool),
 	}
 }
 
@@ -141,7 +144,7 @@ func (e *templateClient) AddConstraint(constraint *unstructured.Unstructured, en
 // GetConstraint returns the Constraint with name for this Template.
 func (e *templateClient) GetConstraint(name string) (*unstructured.Unstructured, error) {
 	constraint, found := e.constraints[name]
-	if !found {
+	if !found || e.pendingWrites[name] {
 		kind := e.template.Spec.CRD.Spec.Names.Kind
 		return nil, fmt.Errorf("%w: %q %q", ErrMissingConstraint, kind, name)
 	}
@@ -151,23 +154,7 @@ func (e *templateClient) GetConstraint(name string) (*unstructured.Unstructured,
 
 func (e *templateClient) RemoveConstraint(name string) {
 	delete(e.constraints, name)
-}
-
-// Matches returns a map from Constraint names to the results of running Matchers
-// against the passed review.
-//
-// ignoredTargets specifies the targets whose matchers to not run.
-func (e *templateClient) Matches(target string, review interface{}, enforcementPoints []string) map[string]constraintMatchResult {
-	result := make(map[string]constraintMatchResult)
-
-	for name, constraint := range e.constraints {
-		cResult := constraint.matches(target, review, enforcementPoints...)
-		if cResult != nil {
-			result[name] = *cResult
-		}
-	}
-
-	return result
+	delete(e.pendingWrites, name)
 }
 
 func makeMatchers(targets []handler.TargetHandler, constraint *unstructured.Unstructured) (map[string]constraintlib.Matcher, error) {

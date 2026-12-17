@@ -49,3 +49,59 @@ type TargetHandler interface {
 	// review.
 	ToMatcher(constraint *unstructured.Unstructured) (constraints.Matcher, error)
 }
+
+// ReviewIndexer optionally narrows candidate matchers before Match. For a
+// non-empty ReviewKey, every matcher that could match or return an error
+// must either include that key in MatcherKeys or return no keys. An empty
+// review key requests a full scan. Matcher keys must remain stable for the
+// lifetime of the matcher. The client's regular Match check always runs on
+// candidates.
+type ReviewIndexer interface {
+	ReviewKey(review any) string
+	MatcherKeys(matcher constraints.Matcher) []string
+}
+
+// ReviewPartitioner optionally subdivides a ReviewIndexer's candidates.
+// Each matcher belongs to one stable partition. The empty partition is
+// always visited. An empty review partition visits every partition of the
+// selected keys. Otherwise a matcher outside those two partitions must
+// neither match nor return an error. A full scan ignores partitions.
+type ReviewPartitioner interface {
+	ReviewPartition(review any, key string) string
+	MatcherPartition(matcher constraints.Matcher) string
+}
+
+// MultiReviewPartitioner optionally subdivides a ReviewIndexer's candidates.
+// MatcherPartitions returns stable keys for all possible matches and
+// errors. An empty slice or any empty key makes the matcher universal.
+// An empty review partition visits every candidate for the selected
+// keys exactly once. A full scan ignores partitions.
+type MultiReviewPartitioner interface {
+	ReviewPartition(review any, key string) string
+	MatcherPartitions(matcher constraints.Matcher) []string
+}
+
+// ReviewCandidateFilter optionally narrows the unpartitioned matchers of
+// an indexed review with a non-empty partition. CandidateKey returns an
+// additional key within that partition, or "" to disable filtering.
+// MayMatch must be stable for the same matcher, partition and candidate
+// key. It must include every possible match and error, including in the
+// bucket shared by all review kinds. The client still calls Match on
+// every candidate and invalidates the cache when matchers change.
+type ReviewCandidateFilter interface {
+	CandidateKey(review any) string
+	MayMatch(matcher constraints.Matcher, review any) bool
+}
+
+// ReviewAttributeIndexer optionally narrows a ReviewIndexer's candidates
+// by one required key/value pair per matcher. An empty key leaves the matcher
+// unrestricted. The pair must be stable for the lifetime of the matcher.
+//
+// ReviewAttributes returns read-only snapshots for both sides of a change.
+// A matcher whose pair is absent from both must neither match nor return an
+// error. A nil map represents no attributes. Return ok=false if the
+// attributes are unknown, so the client visits all attribute groups.
+type ReviewAttributeIndexer interface {
+	MatcherAttribute(matcher constraints.Matcher) (key, value string)
+	ReviewAttributes(review any) (current, previous map[string]string, ok bool)
+}

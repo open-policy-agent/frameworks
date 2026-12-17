@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/open-policy-agent/opa/v1/ast"
+	"github.com/open-policy-agent/opa/v1/rego"
 
 	"github.com/open-policy-agent/frameworks/constraint/pkg/client/drivers/rego/schema"
 	clienterrors "github.com/open-policy-agent/frameworks/constraint/pkg/client/errors"
@@ -16,13 +17,19 @@ import (
 // ErrNoRego indicates that Rego source code could not be extracted from the constraint template.
 var ErrNoRego = errors.New("could not extract Rego from the constraint template")
 
+type compiledTemplate struct {
+	compiler  *ast.Compiler
+	query     rego.PreparedEvalQuery
+	cacheable bool
+}
+
 // Compilers is a threadsafe store of Compilers for ConstraintTemplates.
 type Compilers struct {
 	mtx sync.RWMutex
 
 	// compilers is a map from target name to a map from Constraint kind to the
 	// compiler for the corresponding ConstraintTemplate.
-	compilers map[string]map[string]*ast.Compiler
+	compilers map[string]map[string]*compiledTemplate
 
 	// externs are the subpaths of "data" which ConstraintTemplates are allowed to
 	// reference without being defined. For example, "inventory" for "data.inventory".
@@ -31,9 +38,16 @@ type Compilers struct {
 	capabilities *ast.Capabilities
 }
 
-func (d *Compilers) addTemplate(templ *templates.ConstraintTemplate, printEnabled bool) error {
-	compilers := make(map[string]*ast.Compiler)
+func (d *Compilers) addTemplate(templ *templates.ConstraintTemplate, printEnabled bool, prepare func(string, *ast.Compiler) (rego.PreparedEvalQuery, error)) (err error) {
+	compilers := make(map[string]*compiledTemplate)
 
+	defer func() {
+		if err != nil {
+			for _, compiled := range compilers {
+				compiled.query.Close()
+			}
+		}
+	}()
 	modules, err := parseConstraintTemplate(templ, d.externs)
 	if err != nil {
 		return err
@@ -45,7 +59,11 @@ func (d *Compilers) addTemplate(templ *templates.ConstraintTemplate, printEnable
 			return err
 		}
 
-		compilers[target] = compiler
+		query, err := prepare(target, compiler)
+		if err != nil {
+			return err
+		}
+		compilers[target] = &compiledTemplate{compiler: compiler, query: query, cacheable: queryIsPure(compiler)}
 	}
 
 	// Don't lock the mutex until after compilation is done. Compilation is
@@ -55,19 +73,16 @@ func (d *Compilers) addTemplate(templ *templates.ConstraintTemplate, printEnable
 	defer d.mtx.Unlock()
 
 	kind := templ.Spec.CRD.Spec.Names.Kind
-	for target, targetCompilers := range d.compilers {
-		delete(targetCompilers, kind)
-		d.compilers[target] = targetCompilers
-	}
+	d.deleteKind(kind)
 
 	if d.compilers == nil {
-		d.compilers = make(map[string]map[string]*ast.Compiler)
+		d.compilers = make(map[string]map[string]*compiledTemplate)
 	}
 
 	for target, compiler := range compilers {
 		targetCompilers := d.compilers[target]
 		if targetCompilers == nil {
-			targetCompilers = make(map[string]*ast.Compiler)
+			targetCompilers = make(map[string]*compiledTemplate)
 		}
 		targetCompilers[kind] = compiler
 		d.compilers[target] = targetCompilers
@@ -76,29 +91,27 @@ func (d *Compilers) addTemplate(templ *templates.ConstraintTemplate, printEnable
 	return nil
 }
 
-func (d *Compilers) getCompiler(target, kind string) *ast.Compiler {
+func (d *Compilers) getCompiler(target, kind string) *compiledTemplate {
 	d.mtx.RLock()
 	defer d.mtx.RUnlock()
 
-	if len(d.compilers) == 0 {
-		return nil
-	}
-
-	targetCompilers := d.compilers[target]
-	if len(targetCompilers) == 0 {
-		return nil
-	}
-
-	return targetCompilers[kind]
+	return d.compilers[target][kind]
 }
 
 func (d *Compilers) removeTemplate(kind string) {
 	d.mtx.Lock()
 	defer d.mtx.Unlock()
 
-	for target, templateCompilers := range d.compilers {
-		delete(templateCompilers, kind)
-		d.compilers[target] = templateCompilers
+	d.deleteKind(kind)
+}
+
+// The driver write lock excludes evaluations while old queries are closed.
+func (d *Compilers) deleteKind(kind string) {
+	for _, byKind := range d.compilers {
+		if old := byKind[kind]; old != nil {
+			old.query.Close()
+			delete(byKind, kind)
+		}
 	}
 }
 
@@ -113,7 +126,7 @@ func (d *Compilers) list() map[string]map[string]*ast.Compiler {
 		resultTargetCompilers := make(map[string]*ast.Compiler)
 
 		for kind, compiler := range targetCompilers {
-			resultTargetCompilers[kind] = compiler
+			resultTargetCompilers[kind] = compiler.compiler
 		}
 
 		result[targetName] = resultTargetCompilers
