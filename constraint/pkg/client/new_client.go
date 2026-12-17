@@ -3,6 +3,8 @@ package client
 import (
 	"fmt"
 
+	"k8s.io/utils/lru"
+
 	"github.com/open-policy-agent/frameworks/constraint/pkg/client/drivers"
 )
 
@@ -11,6 +13,7 @@ func NewClient(opts ...Opt) (*Client, error) {
 	c := &Client{
 		templates:      make(map[string]*templateClient),
 		index:          make(matchIndex),
+		candidates:     lru.New(1024),
 		drivers:        make(map[string]drivers.Driver),
 		driverPriority: make(map[string]int),
 	}

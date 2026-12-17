@@ -1,6 +1,7 @@
 package client_test
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -202,4 +203,81 @@ func TestReviewPartitions(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("pod", "", 0)
+}
+
+type filteredHandler struct {
+	partitionedHandler
+	calls int
+}
+
+func (*filteredHandler) MatcherPartitions(constraints.Matcher) []string { return nil }
+func (*filteredHandler) CandidateKey(any) string                        { return "eligible" }
+func (h *filteredHandler) MayMatch(m constraints.Matcher, review any) bool {
+	h.calls++
+	matcher, ok := m.(*countingMatcher)
+	r, valid := review.(*indexedReview)
+	return !ok || !valid || matcher.partition == "" || matcher.partition == r.partition
+}
+
+func TestCandidateCacheLifecycle(t *testing.T) {
+	h := &filteredHandler{}
+	d, err := rego.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := client.NewClient(client.Targets(h), client.Driver(d), client.EnforcementPoints("audit"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	tmpl := cts.New()
+	if _, err := c.AddTemplate(ctx, tmpl); err != nil {
+		t.Fatal(err)
+	}
+	add := func(name, selector string) {
+		t.Helper()
+		if _, err := c.AddConstraint(ctx, cts.MakeConstraint(t, cts.MockTemplate, name, cts.MatchNamespace(selector))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 70 {
+		add(fmt.Sprintf("c-%d", i), fmt.Sprintf("pod/ns-%d", i))
+	}
+	check := func(ns string, hit bool, want ...string) {
+		t.Helper()
+		h.calls, h.visits = 0, 0
+		resp, err := c.Review(ctx, &indexedReview{key: "pod", partition: ns})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, r := range resp.Results() {
+			got = append(got, r.Constraint.GetName())
+		}
+		slices.Sort(got)
+		if (h.calls == 0) != hit || h.visits != len(want) || !slices.Equal(got, want) {
+			t.Fatalf("ns %s: calls=%d, visits=%d, results=%v, want hit=%v and %v", ns, h.calls, h.visits, got, hit, want)
+		}
+	}
+	check("ns-1", false, "c-1")
+	check("ns-1", true, "c-1")
+	check("absent", false)
+	check("absent", true)
+	add("new", "pod/absent")
+	check("absent", false, "new")
+	add("new", "pod/ns-1")
+	check("absent", false)
+	check("ns-1", false, "c-1", "new")
+	if _, err := c.RemoveConstraint(ctx, cts.MakeConstraint(t, cts.MockTemplate, "c-1")); err != nil {
+		t.Fatal(err)
+	}
+	check("ns-1", false, "new")
+	for i := range 1024 {
+		check(fmt.Sprintf("other-%d", i), false)
+	}
+	check("ns-1", false, "new")
+	if _, err := c.RemoveTemplate(ctx, tmpl); err != nil {
+		t.Fatal(err)
+	}
+	check("ns-1", true)
 }

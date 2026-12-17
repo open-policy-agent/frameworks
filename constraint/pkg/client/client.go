@@ -23,6 +23,7 @@ import (
 	admissionv1 "k8s.io/api/admission/v1"
 	"k8s.io/apiextensions-apiserver/pkg/apis/apiextensions"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/utils/lru"
 )
 
 const statusField = "status"
@@ -65,8 +66,9 @@ type Client struct {
 	policyRevision uint64
 
 	// templates is a map from a Template's name to its entry.
-	templates map[string]*templateClient
-	index     matchIndex
+	templates  map[string]*templateClient
+	index      matchIndex
+	candidates *lru.Cache
 
 	// enforcementPoints is array of enforcement points for which this client may be used.
 	enforcementPoints []string

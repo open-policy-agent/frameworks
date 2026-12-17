@@ -80,3 +80,15 @@ type MultiReviewPartitioner interface {
 	ReviewPartition(review any, key string) string
 	MatcherPartitions(matcher constraints.Matcher) []string
 }
+
+// ReviewCandidateFilter optionally narrows the unpartitioned matchers of
+// an indexed review with a non-empty partition. CandidateKey returns an
+// additional key within that partition, or "" to disable filtering.
+// MayMatch must be stable for the same matcher, partition and candidate
+// key. It must include every possible match and error, including in the
+// bucket shared by all review kinds. The client still calls Match on
+// every candidate and invalidates the cache when matchers change.
+type ReviewCandidateFilter interface {
+	CandidateKey(review any) string
+	MayMatch(matcher constraints.Matcher, review any) bool
+}

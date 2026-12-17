@@ -28,6 +28,7 @@ func (c *Client) updateIndex(cc *constraintClient, template *templateClient) {
 	if cc == nil {
 		return
 	}
+	c.candidates.Clear()
 	for target, matcher := range cc.matchers {
 		indexer, ok := c.targets[target].(handler.ReviewIndexer)
 		if !ok {
@@ -86,7 +87,8 @@ func (c *Client) visitCandidates(target string, review any, visit func(*template
 				partition = p.ReviewPartition(review, key)
 			}
 			for _, k := range [...]string{"", key} {
-				partitions := c.index[matchKey{target, k}]
+				bucketKey := matchKey{target, k}
+				partitions := c.index[bucketKey]
 				if partition == "" {
 					if len(partitions) == 1 {
 						for _, bucket := range partitions {
@@ -105,7 +107,7 @@ func (c *Client) visitCandidates(target string, review any, visit func(*template
 						}
 					}
 				} else {
-					partitions[""].visit(visit)
+					c.filterCandidates(bucketKey, partition, partitions[""], review).visit(visit)
 					partitions[partition].visit(visit)
 				}
 			}
@@ -117,4 +119,47 @@ func (c *Client) visitCandidates(target string, review any, visit func(*template
 			visit(template, cc)
 		}
 	}
+}
+
+type candidateKey struct {
+	bucket              matchKey
+	partition, selector string
+}
+
+// The client read lock pins the index while concurrent reviews populate
+// the LRU. Cache only small candidate sets, never reviews or decisions.
+// A nil bucket records that it was cheaper to use the original index.
+func (c *Client) filterCandidates(key matchKey, partition string, bucket matchBucket, review any) matchBucket {
+	const maxCandidates = 64
+	if len(bucket) <= maxCandidates {
+		return bucket
+	}
+	filter, ok := c.targets[key.target].(handler.ReviewCandidateFilter)
+	if !ok {
+		return bucket
+	}
+	selector := filter.CandidateKey(review)
+	if selector == "" || len(selector)+len(partition)+len(key.key)+len(key.target) > 4096 {
+		return bucket
+	}
+	k := candidateKey{key, partition, selector}
+	if value, ok := c.candidates.Get(k); ok {
+		if cached, ok := value.(matchBucket); ok && cached != nil {
+			return cached
+		}
+		return bucket
+	}
+	selected := make(matchBucket)
+	for cc, template := range bucket {
+		if !filter.MayMatch(cc.matchers[key.target], review) {
+			continue
+		}
+		if len(selected) == maxCandidates {
+			c.candidates.Add(k, matchBucket(nil))
+			return bucket
+		}
+		selected[cc] = template
+	}
+	c.candidates.Add(k, selected)
+	return selected
 }
