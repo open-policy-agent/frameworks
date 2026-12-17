@@ -153,23 +153,6 @@ func (e *templateClient) RemoveConstraint(name string) {
 	delete(e.constraints, name)
 }
 
-// Matches returns a map from Constraint names to the results of running Matchers
-// against the passed review.
-//
-// ignoredTargets specifies the targets whose matchers to not run.
-func (e *templateClient) Matches(target string, review interface{}, enforcementPoints []string) map[string]constraintMatchResult {
-	result := make(map[string]constraintMatchResult)
-
-	for name, constraint := range e.constraints {
-		cResult := constraint.matches(target, review, enforcementPoints...)
-		if cResult != nil {
-			result[name] = *cResult
-		}
-	}
-
-	return result
-}
-
 func makeMatchers(targets []handler.TargetHandler, constraint *unstructured.Unstructured) (map[string]constraintlib.Matcher, error) {
 	result := make(map[string]constraintlib.Matcher)
 	errs := clienterrors.ErrorMap{}

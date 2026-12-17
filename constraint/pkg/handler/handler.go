@@ -49,3 +49,14 @@ type TargetHandler interface {
 	// review.
 	ToMatcher(constraint *unstructured.Unstructured) (constraints.Matcher, error)
 }
+
+// ReviewIndexer optionally narrows candidate matchers before Match. For a
+// non-empty ReviewKey, every matcher that could match or return an error
+// must either include that key in MatcherKeys or return no keys. An empty
+// review key requests a full scan. Matcher keys must remain stable for the
+// lifetime of the matcher. The client's regular Match check always runs on
+// candidates.
+type ReviewIndexer interface {
+	ReviewKey(review any) string
+	MatcherKeys(matcher constraints.Matcher) []string
+}

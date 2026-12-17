@@ -66,6 +66,7 @@ type Client struct {
 
 	// templates is a map from a Template's name to its entry.
 	templates map[string]*templateClient
+	index     matchIndex
 
 	// enforcementPoints is array of enforcement points for which this client may be used.
 	enforcementPoints []string
@@ -311,6 +312,9 @@ func (c *Client) RemoveTemplate(ctx context.Context, templ *templates.Constraint
 		delete(cached.activeDrivers, driverN)
 	}
 
+	for _, cc := range cached.constraints {
+		c.updateIndex(cc, nil)
+	}
 	delete(c.templates, name)
 
 	for _, target := range cached.targets {
@@ -380,12 +384,15 @@ func (c *Client) AddConstraint(ctx context.Context, constraint *unstructured.Uns
 		return resp, err
 	}
 
+	old := cached.constraints[constraint.GetName()]
 	changed, err := cached.AddConstraint(constraintWithDefaults, c.enforcementPoints)
 	if err != nil {
 		return resp, err
 	}
 
 	if changed {
+		c.updateIndex(old, nil)
+		c.updateIndex(cached.constraints[constraint.GetName()], cached)
 		c.policyRevision++
 		err = driver.AddConstraint(ctx, constraintWithDefaults)
 		if err != nil {
@@ -441,6 +448,7 @@ func (c *Client) RemoveConstraint(ctx context.Context, constraint *unstructured.
 		resp.Handled[target.GetName()] = true
 	}
 
+	c.updateIndex(cached.constraints[constraint.GetName()], nil)
 	cached.RemoveConstraint(constraint.GetName())
 
 	return resp, nil
@@ -642,8 +650,45 @@ func (c *Client) RemoveData(ctx context.Context, data interface{}) (*types.Respo
 	return resp, &errMap
 }
 
-func (c *Client) actionKey(constraint *unstructured.Unstructured) string {
-	return fmt.Sprintf("%s.%s", constraint.GetKind(), constraint.GetName())
+// PolicyState describes the loaded policy under the same lock as Review.
+// Ready rules out incomplete driver transitions. AllCacheable is stronger:
+// all active templates support reuse given identical inputs. A policy can
+// have stable match criteria even if its result depends on external data.
+type PolicyState struct {
+	Revision     uint64
+	Ready        bool
+	AllCacheable bool
+}
+
+// PolicyState returns a snapshot. Check PolicyRevisionCurrent before reuse.
+func (c *Client) PolicyState() PolicyState {
+	c.mtx.RLock()
+	defer c.mtx.RUnlock()
+	state := PolicyState{Revision: c.policyRevision, Ready: true, AllCacheable: true}
+	for _, t := range c.templates {
+		if len(t.constraints) == 0 {
+			continue
+		}
+		if len(t.activeDrivers) != 1 || t.needsConstraintReplay || t.template == nil {
+			return PolicyState{Revision: c.policyRevision}
+		}
+		if state.AllCacheable {
+			for _, target := range t.targets {
+				if !c.cacheable(t, target.GetName()) {
+					state.AllCacheable = false
+					break
+				}
+			}
+		}
+	}
+	return state
+}
+
+func (c *Client) cacheable(t *templateClient, target string) bool {
+	driver, ok := c.drivers[c.driverForTemplate(t.template)].(interface {
+		IsQueryCacheable(target, kind string) bool
+	})
+	return ok && driver.IsQueryCacheable(target, t.template.Spec.CRD.Spec.Names.Kind)
 }
 
 // CacheablePolicyRevision returns a process-local policy revision and whether
@@ -652,28 +697,8 @@ func (c *Client) actionKey(constraint *unstructured.Unstructured) string {
 // Callers must also account for target-specific inputs such as namespaces.
 // A driver with queries that depend on replicated data must decline reuse.
 func (c *Client) CacheablePolicyRevision() (uint64, bool) {
-	c.mtx.RLock()
-	defer c.mtx.RUnlock()
-	for _, t := range c.templates {
-		if len(t.constraints) == 0 {
-			continue
-		}
-		if len(t.activeDrivers) != 1 || t.needsConstraintReplay || t.template == nil {
-			return c.policyRevision, false
-		}
-		driver, ok := c.drivers[c.driverForTemplate(t.template)].(interface {
-			IsQueryCacheable(target, kind string) bool
-		})
-		if !ok {
-			return c.policyRevision, false
-		}
-		for _, target := range t.targets {
-			if !driver.IsQueryCacheable(target.GetName(), t.template.Spec.CRD.Spec.Names.Kind) {
-				return c.policyRevision, false
-			}
-		}
-	}
-	return c.policyRevision, true
+	state := c.PolicyState()
+	return state.Revision, state.AllCacheable
 }
 
 // PolicyRevisionCurrent checks a revision against the same lock as Review.
@@ -685,7 +710,9 @@ func (c *Client) PolicyRevisionCurrent(revision uint64) bool {
 
 // Review makes sure the provided object satisfies constraints applicable for specific enforcement points.
 // On error, the responses return value will still be populated so that
-// partial results can be analyzed.
+// partial results can be analyzed. If obj implements DisableAuditCache(),
+// Review calls it when a matched policy cannot safely reuse a pass. Reuse
+// also requires a ready, unchanged PolicyState and identical target inputs.
 func (c *Client) Review(ctx context.Context, obj interface{}, opts ...reviews.ReviewOpt) (*types.Responses, error) {
 	var eps []string
 	cfg := &reviews.ReviewCfg{}
@@ -707,7 +734,7 @@ func (c *Client) Review(ctx context.Context, obj interface{}, opts ...reviews.Re
 	responses := types.NewResponses()
 	errMap := make(clienterrors.ErrorMap)
 
-	ignoredTargets := make(map[string]bool)
+	var operations []string
 	reviews := make(map[string]interface{})
 	// The set of targets should not change after Client is initialized, so it
 	// is safe to defer locking until after reviews have been created.
@@ -719,85 +746,70 @@ func (c *Client) Review(ctx context.Context, obj interface{}, opts ...reviews.Re
 		}
 
 		if !handled {
-			ignoredTargets[name] = true
 			continue
 		}
 
 		reviews[name] = review
+		if cfg.EnforcementPoint == apiconstraints.WebhookEnforcementPoint {
+			if ar, ok := review.(ARGetter); ok {
+				operations = append(operations, string(ar.GetAdmissionRequest().Operation))
+			}
+		}
 	}
 
-	constraintsByTarget := make(map[string][]*unstructured.Unstructured)
-	autorejections := make(map[string][]constraintMatchResult)
-	scopedEnforcementActionsByTarget := make(map[string]map[string][]string)
-	enforcementActionByTarget := make(map[string]map[string]string)
-
-	var templateList []*templateClient
+	// A caller that can reuse passes must be told when any matched
+	// template depends on inputs outside the review (for example inventory).
+	audit, _ := obj.(interface{ DisableAuditCache() })
+	type matches struct {
+		constraints []*unstructured.Unstructured
+		rejected    []*constraintMatchResult
+		actions     map[drivers.ConstraintKey]*constraintMatchResult
+	}
+	byTarget := make(map[string]*matches, len(reviews))
 
 	c.mtx.RLock()
 	defer c.mtx.RUnlock()
 
-	for _, template := range c.templates {
-		if cfg.EnforcementPoint == apiconstraints.WebhookEnforcementPoint {
-			// for backward compatibility, matching all templates by default
-			operationMatched := true
-			for _, review := range reviews {
-				arGetter, ok := review.(ARGetter)
-				if !ok {
-					continue
-				}
-				req := arGetter.GetAdmissionRequest()
-				if !template.MatchesOperation(string(req.Operation)) {
-					operationMatched = false
-					break
+	for target, review := range reviews {
+		m := &matches{actions: make(map[drivers.ConstraintKey]*constraintMatchResult)}
+		byTarget[target] = m
+		c.visitCandidates(target, review, func(template *templateClient, cc *constraintClient) {
+			for _, op := range operations {
+				if !template.MatchesOperation(op) {
+					return
 				}
 			}
-			if !operationMatched {
-				continue
+			result := cc.matches(target, review, eps...)
+			if result == nil {
+				return
 			}
-		}
-		templateList = append(templateList, template)
+			if result.error != nil {
+				m.rejected = append(m.rejected, result)
+				return
+			}
+			if audit != nil && !c.cacheable(template, target) {
+				audit.DisableAuditCache()
+				audit = nil
+			}
+			m.constraints = append(m.constraints, result.constraint)
+			m.actions[drivers.ConstraintKeyFrom(result.constraint)] = result
+		})
 	}
 
 	for target, review := range reviews {
-		var targetConstraints []*unstructured.Unstructured
-		targetScopedEnforcementActions := make(map[string][]string)
-		targetEnforcementAction := make(map[string]string)
-		for _, template := range templateList {
-			matchingConstraints := template.Matches(target, review, eps)
-			for _, matchResult := range matchingConstraints {
-				if matchResult.error == nil {
-					targetConstraints = append(targetConstraints, matchResult.constraint)
-					targetScopedEnforcementActions[c.actionKey(matchResult.constraint)] = matchResult.scopedEnforcementActions
-					targetEnforcementAction[c.actionKey(matchResult.constraint)] = matchResult.enforcementAction
-				} else {
-					autorejections[target] = append(autorejections[target], matchResult)
-				}
-			}
-		}
-		constraintsByTarget[target] = targetConstraints
-		scopedEnforcementActionsByTarget[target] = targetScopedEnforcementActions
-		enforcementActionByTarget[target] = targetEnforcementAction
-	}
-
-	for target, review := range reviews {
-		constraints := constraintsByTarget[target]
-
-		resp, stats, err := c.review(ctx, target, constraints, review, opts...)
+		m := byTarget[target]
+		resp, stats, err := c.review(ctx, target, m.constraints, review, opts...)
 		if err != nil {
 			errMap.Add(target, err)
 			continue
 		}
-
-		for i := range resp.Results {
-			if val, ok := scopedEnforcementActionsByTarget[target][c.actionKey(resp.Results[i].Constraint)]; ok {
-				resp.Results[i].ScopedEnforcementActions = val
-			}
-			if val, ok := enforcementActionByTarget[target][c.actionKey(resp.Results[i].Constraint)]; ok {
-				resp.Results[i].EnforcementAction = val
+		for _, result := range resp.Results {
+			if matched := m.actions[drivers.ConstraintKeyFrom(result.Constraint)]; matched != nil {
+				result.ScopedEnforcementActions = matched.scopedEnforcementActions
+				result.EnforcementAction = matched.enforcementAction
 			}
 		}
-
-		for _, autorejection := range autorejections[target] {
+		for _, autorejection := range m.rejected {
 			resp.AddResult(autorejection.ToResult())
 		}
 

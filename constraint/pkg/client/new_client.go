@@ -10,6 +10,7 @@ import (
 func NewClient(opts ...Opt) (*Client, error) {
 	c := &Client{
 		templates:      make(map[string]*templateClient),
+		index:          make(matchIndex),
 		drivers:        make(map[string]drivers.Driver),
 		driverPriority: make(map[string]int),
 	}

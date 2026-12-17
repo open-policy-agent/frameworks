@@ -232,16 +232,16 @@ func (d *Driver) eval(ctx context.Context, compiler *ast.Compiler, target string
 		return nil, nil, err
 	}
 	defer query.Close()
-	return evalQuery(ctx, query, input, d.traceEnabled)
+	return evalQuery(ctx, query, input, d.traceEnabled, nil)
 }
 
-func evalQuery(ctx context.Context, query rego.PreparedEvalQuery, input ast.Value, trace bool) (rego.ResultSet, *string, error) {
+func evalQuery(ctx context.Context, query rego.PreparedEvalQuery, input ast.Value, trace bool, cancel topdown.Cancel) (rego.ResultSet, *string, error) {
 	if !trace {
-		res, err := query.Eval(ctx, rego.EvalParsedInput(input))
+		res, err := query.Eval(ctx, rego.EvalParsedInput(input), rego.EvalExternalCancel(cancel))
 		return res, nil, err
 	}
 	buf := topdown.NewBufferTracer()
-	res, err := query.Eval(ctx, rego.EvalParsedInput(input), rego.EvalQueryTracer(buf))
+	res, err := query.Eval(ctx, rego.EvalParsedInput(input), rego.EvalExternalCancel(cancel), rego.EvalQueryTracer(buf))
 	b := &bytes.Buffer{}
 	topdown.PrettyTrace(b, *buf)
 	return res, ptr.To(b.String()), err
@@ -256,19 +256,14 @@ func (d *Driver) Query(ctx context.Context, target string, constraints []*unstru
 	constraintsByKind := toConstraintsByKind(constraints)
 
 	traceBuilder := strings.Builder{}
-	constraintsMap := drivers.KeyMap(constraints)
+	var constraintsMap map[drivers.ConstraintKey]*unstructured.Unstructured
 
 	var results []*types.Result
 
-	// Round-trip review through JSON so that the review object is round-tripped
-	// once per call to Query instead of once per compiler.
-	reviewMap, err := toInterfaceMap(review)
+	reviewMap, err := reviewInput(review)
 	if err != nil {
 		return nil, err
 	}
-
-	d.mtx.RLock()
-	defer d.mtx.RUnlock()
 
 	cfg := &reviews.ReviewCfg{}
 	for _, opt := range opts {
@@ -279,6 +274,22 @@ func (d *Driver) Query(ctx context.Context, target string, constraints []*unstru
 	// namespace labels and metadata via input.review.namespaceObject.
 	// Value is the namespace object for namespaced resources, or nil for cluster-scoped resources.
 	reviewMap["namespaceObject"] = cfg.Namespace
+
+	// The review is immutable for the duration of Query. Only the constraint
+	// keys vary between templates. Keep shared setup out of per-template timings.
+	parsedReview, err := ast.InterfaceToValue(reviewMap)
+	if err != nil {
+		return nil, err
+	}
+
+	// All evaluations in this request have the same lifetime. Supplying the
+	// cancel handle avoids a separate watcher goroutine for every template.
+	cancel := topdown.NewCancel()
+	stop := context.AfterFunc(ctx, cancel.Cancel)
+	defer stop()
+
+	d.mtx.RLock()
+	defer d.mtx.RUnlock()
 
 	var statsEntries []*instrumentation.StatsEntry
 
@@ -292,14 +303,11 @@ func (d *Driver) Query(ctx context.Context, target string, constraints []*unstru
 			return nil, fmt.Errorf("missing Template %q for target %q", kind, target)
 		}
 
-		// Parse input into an ast.Value to avoid round-tripping through JSON when
-		// possible.
-		parsedInput, err := toParsedInput(target, kindConstraints, reviewMap)
-		if err != nil {
-			return nil, err
+		parsedInput := queryInput(target, kindConstraints, parsedReview)
+		if ctx.Err() != nil {
+			cancel.Cancel()
 		}
-
-		resultSet, trace, err := evalQuery(ctx, compiler.query, parsedInput, d.traceEnabled || cfg.TracingEnabled)
+		resultSet, trace, err := evalQuery(ctx, compiler.query, parsedInput, d.traceEnabled || cfg.TracingEnabled, cancel)
 		evalEndTime := time.Since(evalStartTime)
 		if err != nil {
 			resultSet = make(rego.ResultSet, 0, len(kindConstraints))
@@ -321,12 +329,16 @@ func (d *Driver) Query(ctx context.Context, target string, constraints []*unstru
 			traceBuilder.WriteString(*trace)
 		}
 
-		kindResults, err := drivers.ToResults(constraintsMap, resultSet)
-		if err != nil {
-			return nil, err
+		if len(resultSet) != 0 {
+			if constraintsMap == nil {
+				constraintsMap = drivers.KeyMap(constraints)
+			}
+			kindResults, err := drivers.ToResults(constraintsMap, resultSet)
+			if err != nil {
+				return nil, err
+			}
+			results = append(results, kindResults...)
 		}
-
-		results = append(results, kindResults...)
 
 		if d.gatherStats || (cfg != nil && cfg.StatsEnabled) {
 			statsEntries = append(statsEntries,
@@ -474,6 +486,23 @@ func requireModuleRules(module *ast.Module, requiredRules map[string]struct{}) e
 	return nil
 }
 
+// ReviewInput lets a target reuse its decoded review. The returned map must
+// have the same fields and values as a JSON round trip through encoding/json.
+// Query takes ownership of the top-level map and only reads nested values.
+// Return nil to use the standard conversion.
+type ReviewInput interface {
+	RegoReviewInput() (map[string]any, error)
+}
+
+func reviewInput(obj any) (map[string]any, error) {
+	if provider, ok := obj.(ReviewInput); ok {
+		if m, err := provider.RegoReviewInput(); m != nil || err != nil {
+			return m, err
+		}
+	}
+	return toInterfaceMap(obj)
+}
+
 func toInterfaceMap(obj interface{}) (map[string]interface{}, error) {
 	jsn, err := json.Marshal(obj)
 	if err != nil {
@@ -488,19 +517,6 @@ func toInterfaceMap(obj interface{}) (map[string]interface{}, error) {
 	return result, nil
 }
 
-func toKeySlice(constraints []*unstructured.Unstructured) []interface{} {
-	var keys []interface{}
-	for _, constraint := range constraints {
-		key := drivers.ConstraintKeyFrom(constraint)
-		keys = append(keys, map[string]interface{}{
-			"kind": key.Kind,
-			"name": key.Name,
-		})
-	}
-
-	return keys
-}
-
 func toConstraintsByKind(constraints []*unstructured.Unstructured) map[string][]*unstructured.Unstructured {
 	constraintsByKind := make(map[string][]*unstructured.Unstructured)
 	for _, constraint := range constraints {
@@ -511,18 +527,18 @@ func toConstraintsByKind(constraints []*unstructured.Unstructured) map[string][]
 	return constraintsByKind
 }
 
-func toParsedInput(target string, constraints []*unstructured.Unstructured, review map[string]interface{}) (ast.Value, error) {
-	// Store constraint keys in a format InterfaceToValue does not need to
-	// round-trip through JSON.
-	constraintKeys := toKeySlice(constraints)
-
-	input := map[string]interface{}{
-		"target":      target,
-		"constraints": constraintKeys,
-		"review":      review,
+func queryInput(target string, constraints []*unstructured.Unstructured, review ast.Value) ast.Value {
+	keys := make([]*ast.Term, len(constraints))
+	for i, constraint := range constraints {
+		key := drivers.ConstraintKeyFrom(constraint)
+		keys[i] = ast.ObjectTerm(
+			ast.Item(ast.StringTerm("kind"), ast.StringTerm(key.Kind)),
+			ast.Item(ast.StringTerm("name"), ast.StringTerm(key.Name)),
+		)
 	}
-
-	// Parse input into an ast.Value to avoid round-tripping through JSON when
-	// possible.
-	return ast.InterfaceToValue(input)
+	return ast.NewObject(
+		ast.Item(ast.StringTerm("target"), ast.StringTerm(target)),
+		ast.Item(ast.StringTerm("constraints"), ast.ArrayTerm(keys...)),
+		ast.Item(ast.StringTerm("review"), ast.NewTerm(review)),
+	)
 }

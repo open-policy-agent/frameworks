@@ -3,6 +3,7 @@ package rego
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 
@@ -53,6 +54,7 @@ func TestQueryCacheable(t *testing.T) {
 		{"constant", "true", true},
 		{"review", "input.review.object.spec.containers[_].securityContext.privileged == true", true},
 		{"parameters", "input.parameters.label == input.review.object.metadata.name", true},
+		{"deterministic helpers", `any([re_match("a", trim(replace(input.review.s, "x", "a"), " "))]); to_number(substring(input.review.s, 0, 1)) > 0; strings.any_prefix_match(input.review.s, "a"); count({input.review.s} | {"a"}) > 0`, true},
 		{"clock", "time.now_ns() > 0", false},
 		{"random", `rand.intn("x", 5) > 0`, false},
 		{"referential", "data.inventory.cluster", false},
@@ -88,5 +90,80 @@ violation[{"msg":"denied"}] { input.parameters.deny }`, nil)
 		if err != nil || len(r.Results) != want {
 			t.Fatalf("expected %d results, got %+v, %v", want, r, err)
 		}
+	}
+}
+
+type suppliedInput struct {
+	Source string `json:"source"`
+	calls  int
+}
+
+func (in *suppliedInput) RegoReviewInput() (map[string]any, error) {
+	in.calls++
+	switch in.Source {
+	case "fallback":
+		return nil, nil
+	case "error":
+		return nil, fmt.Errorf("input failed")
+	default:
+		return map[string]any{"source": in.Source}, nil
+	}
+}
+
+func TestSharedReviewInput(t *testing.T) {
+	const rule = `package test
+violation[{"msg": concat("/", [input.review.source, input.review.namespaceObject.name])}] { true }`
+	d := newIsolationDriver(t, rule, nil)
+	ctx := t.Context()
+	second := cts.New(cts.OptName("second"), cts.OptCRDNames("Second"), cts.OptTargets(cts.Target(cts.MockTargetHandler, rule)))
+	if err := d.AddTemplate(ctx, second); err != nil {
+		t.Fatal(err)
+	}
+	cs := []*unstructured.Unstructured{cts.MakeConstraint(t, cts.MockTemplate, "foo-1"), cts.MakeConstraint(t, "Second", "foo-1")}
+	if err := d.AddConstraint(ctx, cs[1]); err != nil {
+		t.Fatal(err)
+	}
+	for _, source := range []string{"normal", "fallback", "error"} {
+		input := &suppliedInput{Source: source}
+		r, err := d.Query(ctx, cts.MockTargetHandler, cs, input, reviews.Namespace(map[string]any{"name": "ns"}), reviews.Stats(true), reviews.Tracing(true))
+		if input.calls != 1 {
+			t.Fatalf("input called %d times", input.calls)
+		}
+		if source == "error" {
+			if err == nil || err.Error() != "input failed" {
+				t.Fatalf("expected input error, got %v", err)
+			}
+			continue
+		}
+		if err != nil || len(r.Results) != 2 || len(r.StatsEntries) != 2 || r.Trace == nil {
+			t.Fatalf("response %+v, error %v", r, err)
+		}
+		seen := map[string]bool{}
+		for _, result := range r.Results {
+			kind := result.Constraint.GetKind()
+			if seen[kind] || result.Msg != source+"/ns" {
+				t.Fatalf("unexpected result: %+v", result)
+			}
+			seen[kind] = true
+		}
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	r, err := d.Query(canceled, cts.MockTargetHandler, cs, &suppliedInput{Source: "normal"}, reviews.Namespace(map[string]any{"name": "ns"}))
+	if err == nil {
+		if len(r.Results) != len(cs) {
+			t.Fatalf("missing cancellation results: %+v", r)
+		}
+		for _, result := range r.Results {
+			if !strings.Contains(result.Msg, "cancel") {
+				t.Fatalf("missing cancellation: %s", result.Msg)
+			}
+		}
+	} else if !strings.Contains(err.Error(), "cancel") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	r, err = d.Query(ctx, cts.MockTargetHandler, cs, &suppliedInput{Source: "next"}, reviews.Namespace(map[string]any{"name": "ns"}))
+	if err != nil || len(r.Results) != 2 || r.Results[0].Msg != "next/ns" {
+		t.Fatalf("cancel leaked to next request: %+v, %v", r, err)
 	}
 }

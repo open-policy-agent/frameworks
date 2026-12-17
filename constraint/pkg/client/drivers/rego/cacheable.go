@@ -54,7 +54,8 @@ func pureCall(ref ast.Ref) bool {
 	case "eq", "equal", "neq", "gt", "gte", "lt", "lte", "internal.member_2", "internal.member_3",
 		"count", "contains", "startswith", "endswith", "lower", "upper", "split", "concat", "sprintf",
 		"object.get", "object.keys", "is_null", "is_boolean", "is_number", "is_string", "is_array", "is_object", "is_set",
-		"plus", "minus", "mul", "div", "rem", "regex.match":
+		"plus", "minus", "mul", "div", "rem", "regex.match", "re_match", "any", "or",
+		"to_number", "replace", "substring", "trim", "strings.any_prefix_match":
 		return true
 	default:
 		return false
