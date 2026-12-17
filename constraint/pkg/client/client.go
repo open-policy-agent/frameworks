@@ -145,9 +145,8 @@ func (c *Client) AddTemplate(ctx context.Context, templ *templates.ConstraintTem
 		}
 	}
 
-	// if there is more than one active driver for the template, there is some cleanup to do
-	// from a botched driver swap.
-	if cachedCpy != nil && cachedCpy.SemanticEqual(templ) && len(cached.activeDrivers) == 1 {
+	// An identical template may still need driver cleanup or a replay after a partial removal.
+	if cachedCpy != nil && cachedCpy.SemanticEqual(templ) && len(cached.activeDrivers) == 1 && !cached.needsConstraintReplay {
 		resp.Handled[targetName] = true
 		return resp, nil
 	}
@@ -298,8 +297,9 @@ func (c *Client) RemoveTemplate(ctx context.Context, templ *templates.Constraint
 	c.policyRevision++
 	template := cached.getTemplate()
 
-	// remove the template from all active drivers
-	// to ensure cleanup in case of a botched update
+	// Removal can commit in one store before another fails. If the template
+	// is re-added instead of deleted, restore all parameters before reuse.
+	cached.needsConstraintReplay = true
 	for driverN := range cached.activeDrivers {
 		driver, ok := c.drivers[driverN]
 		if !ok {
@@ -436,8 +436,11 @@ func (c *Client) RemoveConstraint(ctx context.Context, constraint *unstructured.
 	}
 
 	c.policyRevision++
-	// Remove the constraint from all active drivers
-	// in case we are in the middle of a botched update
+	// A failed removal can leave the matcher without its driver parameters.
+	// Retrying the delete or re-adding the constraint clears the pending write.
+	if cached.constraints[constraint.GetName()] != nil {
+		cached.pendingWrites[constraint.GetName()] = true
+	}
 	for driverN := range cached.activeDrivers {
 		driver, ok := c.drivers[driverN]
 		if !ok {

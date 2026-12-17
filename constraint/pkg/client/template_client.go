@@ -37,10 +37,8 @@ type templateClient struct {
 	// them.
 	crd *apiextensions.CustomResourceDefinition
 
-	// if, for some reason, there was an error adding a pre-cached constraint after
-	// a driver switch, AddTemplate returns an error. We should preserve that state
-	// so that we know a constraint replay should be attempted the next time AddTemplate
-	// is called.
+	// A driver switch or an interrupted template removal can leave the driver
+	// missing constraint parameters. Only a complete replay clears this flag.
 	needsConstraintReplay bool
 
 	// activeDrivers keeps track of drivers that are in an ambiguous state due to a failed
