@@ -56,6 +56,22 @@ violation[response] {
     "msg": r.msg,
   }
 }
+
+# Iterate only over names so the paired inputs remain lazy.
+violation[response] {
+  name := input.names[_]
+  key := {"kind": input.kind, "name": name}
+  inp := input.pairs[name]
+  # Run the Template with Constraint.
+  data.template.violation[r] with input as inp
+  # Construct the response, defaulting "details" to empty object if it is not
+  # specified.
+  response := {
+    "key": key,
+    "details": object.get(r, "details", {}),
+    "msg": r.msg,
+  }
+}
 `
 )
 

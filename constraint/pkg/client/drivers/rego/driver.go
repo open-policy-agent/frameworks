@@ -296,6 +296,7 @@ func (d *Driver) Query(ctx context.Context, target string, constraints []*unstru
 	defer d.mtx.RUnlock()
 
 	var statsEntries []*instrumentation.StatsEntry
+	var batchSeen bool
 
 	for kind, kindConstraints := range constraintsByKind {
 		evalStartTime := time.Now()
@@ -313,8 +314,13 @@ func (d *Driver) Query(ctx context.Context, target string, constraints []*unstru
 		traceEnabled := d.traceEnabled || cfg.TracingEnabled
 		var resultSet rego.ResultSet
 		var trace *string
-		if parsedReview == nil && !traceEnabled && compiler.cacheable && len(kindConstraints) == 1 {
-			resultSet, trace, err = d.evalKind(ctx, compiler.query, target, kindConstraints[0], reviewMap, cancel)
+		// The first batch used to force all subsequent singleton
+		// evaluations onto the eager path, which returns native numbers
+		// in parameter maps. Preserve that behavior even for lazy batches.
+		batch := len(kindConstraints) > 1
+		if parsedReview == nil && !traceEnabled && compiler.cacheable && (batch || !batchSeen) {
+			batchSeen = batch
+			resultSet, trace, err = d.evalKind(ctx, compiler.query, target, kindConstraints, reviewMap, &parsedReview, cancel)
 		} else {
 			if parsedReview == nil {
 				parsedReview, err = ast.InterfaceToValue(reviewMap)
@@ -563,17 +569,23 @@ func queryInput(target string, constraints []*unstructured.Unstructured, review 
 // different representation to a builtin. In particular OPA formats floats
 // with Go's 'g' format, whereas JSON uses decimal notation up to 1e21.
 func lazySafe(value any) bool {
+	return lazyValue(value, true)
+}
+
+func lazyValue(value any, numbers bool) bool {
 	switch v := value.(type) {
-	case nil, bool, string, int64:
+	case nil, bool, string:
 		return true
+	case int64:
+		return numbers
 	case float64:
-		return v == 0 || (math.Abs(v) >= 1e-4 && math.Abs(v) < 1e6)
+		return numbers && (v == 0 || (math.Abs(v) >= 1e-4 && math.Abs(v) < 1e6))
 	case map[string]any:
 		if v == nil {
 			return false
 		}
 		for _, x := range v {
-			if !lazySafe(x) {
+			if !lazyValue(x, numbers) {
 				return false
 			}
 		}
@@ -583,7 +595,7 @@ func lazySafe(value any) bool {
 			return false
 		}
 		for _, x := range v {
-			if !lazySafe(x) {
+			if !lazyValue(x, numbers) {
 				return false
 			}
 		}
@@ -593,10 +605,10 @@ func lazySafe(value any) bool {
 	}
 }
 
-// For a single constraint, pass the pair directly to the hook. Building
-// that object in Rego hashes every field even on a single-field lookup.
-// Read parameters in the same transaction as the evaluation.
-func (d *Driver) evalKind(ctx context.Context, query rego.PreparedEvalQuery, target string, constraint *unstructured.Unstructured, review map[string]any, cancel topdown.Cancel) (rego.ResultSet, *string, error) {
+// Read every parameter in the evaluation transaction. Keep the pairs in
+// a lazy object keyed by name: an array of pairs would hash the entire
+// review on insertion, even if the policy only reads one field.
+func (d *Driver) evalKind(ctx context.Context, query rego.PreparedEvalQuery, target string, constraints []*unstructured.Unstructured, review map[string]any, parsedReview *ast.Value, cancel topdown.Cancel) (rego.ResultSet, *string, error) {
 	store, err := d.storage.getStorage(ctx, target)
 	if err != nil {
 		return nil, nil, err
@@ -606,26 +618,52 @@ func (d *Driver) evalKind(ctx context.Context, query rego.PreparedEvalQuery, tar
 		return nil, nil, err
 	}
 	defer store.Abort(ctx, txn)
-	key := drivers.ConstraintKeyFrom(constraint)
-	params, err := store.Read(ctx, txn, key.StoragePath())
-	if storage.IsNotFound(err) {
-		return nil, nil, nil
+	var names []any
+	var pairs map[string]any
+	if len(constraints) > 1 {
+		names = make([]any, 0, len(constraints))
+		pairs = make(map[string]any, len(constraints))
 	}
-	if err != nil {
-		return nil, nil, err
-	}
-	var input ast.Value
-	if lazySafe(params) {
-		input = ast.LazyObject(map[string]any{
-			"key":  map[string]any{"kind": key.Kind, "name": key.Name},
-			"pair": map[string]any{"review": review, "parameters": params},
-		})
-	} else {
-		parsed, err := ast.InterfaceToValue(review)
+	for _, constraint := range constraints {
+		key := drivers.ConstraintKeyFrom(constraint)
+		params, err := store.Read(ctx, txn, key.StoragePath())
+		if storage.IsNotFound(err) {
+			continue
+		}
 		if err != nil {
 			return nil, nil, err
 		}
-		input = queryInput(target, []*unstructured.Unstructured{constraint}, parsed)
+		// Singletons already copy numbers as json.Number. Batches
+		// historically expose native numbers in parameter maps.
+		if !lazyValue(params, len(constraints) == 1) {
+			parsed, err := ast.InterfaceToValue(review)
+			if err != nil {
+				return nil, nil, err
+			}
+			input := queryInput(target, constraints, parsed)
+			if len(constraints) == 1 {
+				return evalQuery(ctx, query, input, false, cancel, txn)
+			}
+			// Reuse the parsed review for subsequent kinds as on the
+			// original batch path. ToResult deep-copies the binding.
+			*parsedReview = parsed
+			results, err := query.Eval(ctx, rego.EvalTransaction(txn), rego.EvalParsedInput(input), rego.EvalExternalCancel(cancel))
+			return results, nil, err
+		}
+		pair := map[string]any{"review": review, "parameters": params}
+		if len(constraints) == 1 {
+			input := ast.LazyObject(map[string]any{
+				"key":  map[string]any{"kind": key.Kind, "name": key.Name},
+				"pair": pair,
+			})
+			return evalQuery(ctx, query, input, false, cancel, txn)
+		}
+		names = append(names, key.Name)
+		pairs[key.Name] = pair
 	}
+	if len(names) == 0 {
+		return nil, nil, nil
+	}
+	input := ast.LazyObject(map[string]any{"kind": constraints[0].GetKind(), "names": names, "pairs": pairs})
 	return evalQuery(ctx, query, input, false, cancel, txn)
 }
