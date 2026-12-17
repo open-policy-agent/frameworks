@@ -2,6 +2,7 @@ package client_test
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/open-policy-agent/frameworks/constraint/pkg/client"
@@ -18,8 +19,9 @@ type indexedHandler struct {
 }
 
 type indexedReview struct {
-	key      string
-	disabled bool
+	key       string
+	partition string
+	disabled  bool
 }
 
 func (r *indexedReview) DisableAuditCache() { r.disabled = true }
@@ -39,18 +41,22 @@ func (*indexedHandler) MatcherKeys(m constraints.Matcher) []string {
 }
 
 type countingMatcher struct {
-	h   *indexedHandler
-	key string
+	h         *indexedHandler
+	key       string
+	partition string
 }
 
 func (h *indexedHandler) ToMatcher(c *unstructured.Unstructured) (constraints.Matcher, error) {
 	key, _, err := unstructured.NestedString(c.Object, "spec", "match", "matchNamespace")
-	return &countingMatcher{h, key}, err
+	key, partition, _ := strings.Cut(key, "/")
+	return &countingMatcher{h: h, key: key, partition: partition}, err
 }
 
 func (m *countingMatcher) Match(review any) (bool, error) {
 	m.h.visits++
-	return m.key == "" || m.key == m.h.ReviewKey(review), nil
+	r, _ := review.(*indexedReview)
+	return (m.key == "" || m.key == r.key) &&
+		(m.partition == "" || r.partition == "" || m.partition == r.partition), nil
 }
 
 func TestReviewIndexLifecycle(t *testing.T) {
@@ -117,4 +123,77 @@ func TestReviewIndexLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("two", 0, false)
+}
+
+type partitionedHandler struct{ indexedHandler }
+
+func (*partitionedHandler) ReviewPartition(review any, _ string) string {
+	r, _ := review.(*indexedReview)
+	return r.partition
+}
+
+func (*partitionedHandler) MatcherPartition(m constraints.Matcher) string {
+	matcher, _ := m.(*countingMatcher)
+	return matcher.partition
+}
+
+func TestReviewPartitions(t *testing.T) {
+	h := &partitionedHandler{}
+	d, err := rego.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := client.NewClient(client.Targets(h), client.Driver(d), client.EnforcementPoints("audit"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	tmpl := cts.New()
+	if _, err := c.AddTemplate(ctx, tmpl); err != nil {
+		t.Fatal(err)
+	}
+	add := func(name, selector string) {
+		t.Helper()
+		if _, err := c.AddConstraint(ctx, cts.MakeConstraint(t, cts.MockTemplate, name, cts.MatchNamespace(selector))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(key, partition string, visits int, want ...string) {
+		t.Helper()
+		h.visits = 0
+		resp, err := c.Review(ctx, &indexedReview{key: key, partition: partition})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, res := range resp.Results() {
+			got = append(got, res.Constraint.GetName())
+		}
+		slices.Sort(got)
+		if h.visits != visits || !slices.Equal(got, want) {
+			t.Fatalf("review %q/%q: visits=%d results=%v, want %d, %v", key, partition, h.visits, got, visits, want)
+		}
+	}
+
+	add("all", "")
+	add("pods", "pod")
+	add("east", "/east")
+	add("a", "pod/east")
+	add("b", "pod/west")
+	add("c", "node/east")
+	check("pod", "east", 4, "a", "all", "east", "pods")
+	check("pod", "west", 3, "all", "b", "pods")
+	check("pod", "", 5, "a", "all", "b", "east", "pods")
+	check("", "west", 6, "all")
+	add("a", "pod/west")
+	check("pod", "east", 3, "all", "east", "pods")
+	check("pod", "west", 4, "a", "all", "b", "pods")
+	if _, err := c.RemoveConstraint(ctx, cts.MakeConstraint(t, cts.MockTemplate, "a")); err != nil {
+		t.Fatal(err)
+	}
+	check("pod", "west", 3, "all", "b", "pods")
+	if _, err := c.RemoveTemplate(ctx, tmpl); err != nil {
+		t.Fatal(err)
+	}
+	check("pod", "", 0)
 }

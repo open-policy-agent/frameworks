@@ -60,3 +60,13 @@ type ReviewIndexer interface {
 	ReviewKey(review any) string
 	MatcherKeys(matcher constraints.Matcher) []string
 }
+
+// ReviewPartitioner optionally subdivides a ReviewIndexer's candidates.
+// Each matcher belongs to one stable partition. The empty partition is
+// always visited. An empty review partition visits every partition of the
+// selected keys. Otherwise a matcher outside those two partitions must
+// neither match nor return an error. A full scan ignores partitions.
+type ReviewPartitioner interface {
+	ReviewPartition(review any, key string) string
+	MatcherPartition(matcher constraints.Matcher) string
+}
