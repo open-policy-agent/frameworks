@@ -28,6 +28,10 @@ type templateClient struct {
 	// constraints are all currently-known Constraints for this Template.
 	constraints map[string]*constraintClient
 
+	// pendingWrites tracks cached constraints the driver has not acknowledged.
+	// GetConstraint must not let a reconciler mistake these for completed writes.
+	pendingWrites map[string]bool
+
 	// crd is a cache of the generated CustomResourceDefinition generated from
 	// this Template. This is used to validate incoming Constraints before adding
 	// them.
@@ -48,6 +52,7 @@ func newTemplateClient() *templateClient {
 	return &templateClient{
 		constraints:   make(map[string]*constraintClient),
 		activeDrivers: make(map[string]bool),
+		pendingWrites: make(map[string]bool),
 	}
 }
 
@@ -141,7 +146,7 @@ func (e *templateClient) AddConstraint(constraint *unstructured.Unstructured, en
 // GetConstraint returns the Constraint with name for this Template.
 func (e *templateClient) GetConstraint(name string) (*unstructured.Unstructured, error) {
 	constraint, found := e.constraints[name]
-	if !found {
+	if !found || e.pendingWrites[name] {
 		kind := e.template.Spec.CRD.Spec.Names.Kind
 		return nil, fmt.Errorf("%w: %q %q", ErrMissingConstraint, kind, name)
 	}
@@ -151,6 +156,7 @@ func (e *templateClient) GetConstraint(name string) (*unstructured.Unstructured,
 
 func (e *templateClient) RemoveConstraint(name string) {
 	delete(e.constraints, name)
+	delete(e.pendingWrites, name)
 }
 
 func makeMatchers(targets []handler.TargetHandler, constraint *unstructured.Unstructured) (map[string]constraintlib.Matcher, error) {

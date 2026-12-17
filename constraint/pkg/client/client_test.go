@@ -2332,3 +2332,86 @@ func TestCacheablePolicyRevision(t *testing.T) {
 		t.Fatal("template removal didn't invalidate revision")
 	}
 }
+
+type retryDriver struct {
+	*rego.Driver
+	fail   bool
+	writes int
+}
+
+func (d *retryDriver) AddConstraint(ctx context.Context, obj *unstructured.Unstructured) error {
+	d.writes++
+	if d.fail {
+		return fake.ErrTesting
+	}
+	return d.Driver.AddConstraint(ctx, obj)
+}
+
+func TestFailedConstraintWrite(t *testing.T) {
+	ctx := t.Context()
+	base, err := rego.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &retryDriver{Driver: base}
+	c, err := client.NewClient(client.Targets(&handlertest.Handler{}), client.Driver(d), client.EnforcementPoints("audit"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.AddTemplate(ctx, cts.New()); err != nil {
+		t.Fatal(err)
+	}
+	a := cts.MakeConstraint(t, cts.MockTemplate, "first")
+	b := cts.MakeConstraint(t, cts.MockTemplate, "second")
+	if _, err := c.AddConstraint(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	before := c.PolicyState()
+	a.SetLabels(map[string]string{"version": "updated"})
+	d.fail = true
+	for _, obj := range []*unstructured.Unstructured{a, b, a} {
+		if _, err := c.AddConstraint(ctx, obj); !errors.Is(err, fake.ErrTesting) {
+			t.Errorf("failed write returned %v", err)
+		}
+		if _, err := c.GetConstraint(obj); err == nil {
+			t.Error("a failed write was visible as a synchronized constraint")
+		}
+		if state := c.PolicyState(); state.Ready || state.AllCacheable || state.Revision == before.Revision {
+			t.Errorf("unexpected policy state after failed write: %+v", state)
+		}
+	}
+	d.fail = false
+	if _, err := c.AddConstraint(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.GetConstraint(a); err != nil {
+		t.Fatal(err)
+	}
+	pending := c.PolicyState()
+	if pending.Ready || pending.AllCacheable {
+		t.Error("retrying one write cleared another pending write")
+	}
+	if _, err := c.AddConstraint(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	if state := c.PolicyState(); !state.Ready || !state.AllCacheable || state.Revision == pending.Revision {
+		t.Errorf("unexpected state after retry: %+v", state)
+	}
+	if _, err := c.AddConstraint(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	if d.writes != 6 {
+		t.Errorf("got %d driver writes, want 6 including retries", d.writes)
+	}
+	d.fail = true
+	b.SetLabels(map[string]string{"version": "changed"})
+	if _, err := c.AddConstraint(ctx, b); !errors.Is(err, fake.ErrTesting) {
+		t.Fatal("expected a failed update")
+	}
+	if _, err := c.RemoveConstraint(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	if state := c.PolicyState(); !state.Ready || !state.AllCacheable {
+		t.Errorf("removing a pending constraint left state %+v", state)
+	}
+}

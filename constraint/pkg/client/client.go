@@ -234,6 +234,7 @@ func (c *Client) AddTemplate(ctx context.Context, templ *templates.ConstraintTem
 				return resp, fmt.Errorf("%w: while replaying constraints", err)
 			}
 		}
+		clear(cacheEntry.pendingWrites)
 		cacheEntry.needsConstraintReplay = false
 	}
 
@@ -384,7 +385,8 @@ func (c *Client) AddConstraint(ctx context.Context, constraint *unstructured.Uns
 		return resp, err
 	}
 
-	old := cached.constraints[constraint.GetName()]
+	name := constraint.GetName()
+	old := cached.constraints[name]
 	changed, err := cached.AddConstraint(constraintWithDefaults, c.enforcementPoints)
 	if err != nil {
 		return resp, err
@@ -392,12 +394,16 @@ func (c *Client) AddConstraint(ctx context.Context, constraint *unstructured.Uns
 
 	if changed {
 		c.updateIndex(old, nil)
-		c.updateIndex(cached.constraints[constraint.GetName()], cached)
+		c.updateIndex(cached.constraints[name], cached)
+	}
+	// The matcher may already be current even when the previous driver write failed.
+	if changed || cached.pendingWrites[name] {
 		c.policyRevision++
-		err = driver.AddConstraint(ctx, constraintWithDefaults)
-		if err != nil {
+		if err := driver.AddConstraint(ctx, constraintWithDefaults); err != nil {
+			cached.pendingWrites[name] = true
 			return resp, err
 		}
+		delete(cached.pendingWrites, name)
 	}
 
 	for _, target := range cached.targets {
@@ -669,7 +675,7 @@ func (c *Client) PolicyState() PolicyState {
 		if len(t.constraints) == 0 {
 			continue
 		}
-		if len(t.activeDrivers) != 1 || t.needsConstraintReplay || t.template == nil {
+		if len(t.activeDrivers) != 1 || t.needsConstraintReplay || len(t.pendingWrites) != 0 || t.template == nil {
 			return PolicyState{Revision: c.policyRevision}
 		}
 		if state.AllCacheable {
