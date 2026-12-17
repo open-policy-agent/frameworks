@@ -2,7 +2,9 @@ package rego
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -169,5 +171,102 @@ violation[{"msg": concat("/", [input.review.source, input.review.namespaceObject
 	r, err = d.Query(ctx, cts.MockTargetHandler, cs, &suppliedInput{Source: "next"}, reviews.Namespace(map[string]any{"name": "ns"}))
 	if err != nil || len(r.Results) != 2 || r.Results[0].Msg != "next/ns" {
 		t.Fatalf("cancel leaked to next request: %+v, %v", r, err)
+	}
+}
+
+func TestLazyReviewInputs(t *testing.T) {
+	ctx := t.Context()
+	d := newIsolationDriver(t, `package test
+violation[{"msg":input.parameters.tag,"details":input.review.object}] {
+ input.review.object.x[0].n == 42
+ input.review.object == {"x":[{"n":42}],"nil":null}
+ not input.review.object.missing
+ count(object.keys(input)) == 2
+ json.unmarshal(json.marshal(input)) == input
+}`, nil)
+	cs := []*unstructured.Unstructured{}
+	for _, name := range []string{"a", "b", "missing"} {
+		c := cts.MakeConstraint(t, cts.MockTemplate, name, cts.Set(name, "spec", "parameters", "tag"))
+		cs = append(cs, c)
+		if name != "missing" {
+			if err := d.AddConstraint(ctx, c); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	review := map[string]any{"object": map[string]any{"x": []any{map[string]any{"n": 42}}, "nil": nil}}
+	for _, trace := range []bool{false, true} {
+		r, err := d.Query(ctx, cts.MockTargetHandler, cs, review, reviews.Tracing(trace))
+		if err != nil || len(r.Results) != 2 {
+			t.Fatalf("expected two violations, got %+v, %v", r, err)
+		}
+		for _, res := range r.Results {
+			if res.Msg != res.Constraint.GetName() || res.Metadata["details"] == nil {
+				t.Fatalf("unexpected violation %+v", res)
+			}
+		}
+	}
+}
+
+func TestLazyReviewFallback(t *testing.T) {
+	d := newIsolationDriver(t, `package test
+violation[{"msg":"ok"}] {
+ input.review.namespaceObject.metadata.labels == {}
+ json.marshal(input.review.namespaceObject.metadata.labels) == "{}"
+}`, nil)
+	cs := []*unstructured.Unstructured{cts.MakeConstraint(t, cts.MockTemplate, "foo-1")}
+	ns := map[string]any{"metadata": map[string]any{"labels": map[string]string(nil)}}
+	r, err := d.Query(t.Context(), cts.MockTargetHandler, cs, map[string]any{}, reviews.Namespace(ns))
+	if err != nil || len(r.Results) != 1 || r.Results[0].Msg != "ok" {
+		t.Fatalf("typed nil changed: %+v, %v", r, err)
+	}
+	ns["number"] = json.Number("1e99999999999999999999")
+	if _, err := d.Query(t.Context(), cts.MockTargetHandler, cs, map[string]any{}, reviews.Namespace(ns)); err == nil {
+		t.Fatal("expected conversion error")
+	}
+}
+
+func TestLazyReviewMatchesEager(t *testing.T) {
+	d := newIsolationDriver(t, `package test
+violation[{"msg":input.parameters.tag,"details":input.review.object}] {
+ input.review.object.x[0].n == 42
+ input.review.object.metadata.labels.team == "a"
+ not input.review.object.missing
+}`, nil)
+	c := cts.MakeConstraint(t, cts.MockTemplate, "a", cts.Set("denied", "spec", "parameters", "tag"))
+	if err := d.AddConstraint(t.Context(), c); err != nil {
+		t.Fatal(err)
+	}
+	if !d.IsQueryCacheable(cts.MockTargetHandler, cts.MockTemplate) {
+		t.Fatal("expected eligible policy")
+	}
+	cs := []*unstructured.Unstructured{c}
+	for _, n := range []float64{42, 43, 1e12} {
+		review := map[string]any{"object": map[string]any{"x": []any{map[string]any{"n": n}}, "metadata": map[string]any{"labels": map[string]any{"team": "a"}}}}
+		a, e := d.Query(t.Context(), cts.MockTargetHandler, cs, review)
+		b, f := d.Query(t.Context(), cts.MockTargetHandler, cs, review, reviews.Tracing(true))
+		if e != nil || f != nil || !reflect.DeepEqual(a.Results, b.Results) {
+			t.Fatalf("lazy/eager results differ: %+v %+v %v %v", a, b, e, f)
+		}
+	}
+}
+
+func TestFilterWrappedReview(t *testing.T) {
+	d := newIsolationDriver(t, `package test
+violation[{"msg":"filtered"}] {
+ json.filter({"resource":input.review.object}, ["/resource/metadata/name"]).resource.metadata.name == "demo"
+}`, nil)
+	c := cts.MakeConstraint(t, cts.MockTemplate, "sample")
+	if err := d.AddConstraint(t.Context(), c); err != nil {
+		t.Fatal(err)
+	}
+	if d.IsQueryCacheable(cts.MockTargetHandler, cts.MockTemplate) {
+		t.Fatal("json.filter needs eager conversion")
+	}
+	for _, trace := range []bool{false, true} {
+		r, err := d.Query(t.Context(), cts.MockTargetHandler, []*unstructured.Unstructured{c}, map[string]any{"object": map[string]any{"metadata": map[string]any{"name": "demo"}}}, reviews.Tracing(trace))
+		if err != nil || len(r.Results) != 1 || r.Results[0].Msg != "filtered" {
+			t.Fatalf("trace=%v, results=%+v err=%v", trace, r, err)
+		}
 	}
 }

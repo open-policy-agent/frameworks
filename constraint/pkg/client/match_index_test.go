@@ -56,7 +56,7 @@ func (m *countingMatcher) Match(review any) (bool, error) {
 	m.h.visits++
 	r, _ := review.(*indexedReview)
 	return (m.key == "" || m.key == r.key) &&
-		(m.partition == "" || r.partition == "" || m.partition == r.partition), nil
+		(m.partition == "" || r.partition == "" || slices.Contains(strings.Split(m.partition, ","), r.partition)), nil
 }
 
 func TestReviewIndexLifecycle(t *testing.T) {
@@ -132,9 +132,9 @@ func (*partitionedHandler) ReviewPartition(review any, _ string) string {
 	return r.partition
 }
 
-func (*partitionedHandler) MatcherPartition(m constraints.Matcher) string {
+func (*partitionedHandler) MatcherPartitions(m constraints.Matcher) []string {
 	matcher, _ := m.(*countingMatcher)
-	return matcher.partition
+	return strings.Split(matcher.partition, ",")
 }
 
 func TestReviewPartitions(t *testing.T) {
@@ -185,6 +185,12 @@ func TestReviewPartitions(t *testing.T) {
 	check("pod", "west", 3, "all", "b", "pods")
 	check("pod", "", 5, "a", "all", "b", "east", "pods")
 	check("", "west", 6, "all")
+	add("a", "pod/west,east,west")
+	check("pod", "east", 4, "a", "all", "east", "pods")
+	check("pod", "west", 4, "a", "all", "b", "pods")
+	check("pod", "", 5, "a", "all", "b", "east", "pods")
+	add("a", "pod/east,"+strings.Repeat("west,", 65)+"west")
+	check("pod", "north", 3, "all", "pods")
 	add("a", "pod/west")
 	check("pod", "east", 3, "all", "east", "pods")
 	check("pod", "west", 4, "a", "all", "b", "pods")

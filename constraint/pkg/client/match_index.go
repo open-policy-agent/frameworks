@@ -37,33 +37,43 @@ func (c *Client) updateIndex(cc *constraintClient, template *templateClient) {
 		if len(keys) == 0 || slices.Contains(keys, "") {
 			keys = []string{""}
 		}
-		partition := ""
-		if p, ok := indexer.(handler.ReviewPartitioner); ok {
-			partition = p.MatcherPartition(matcher)
+		var names []string
+		switch p := indexer.(type) {
+		case handler.MultiReviewPartitioner:
+			names = p.MatcherPartitions(matcher)
+		case handler.ReviewPartitioner:
+			names = []string{p.MatcherPartition(matcher)}
+		}
+		// Bound the additional index entries for large cross products.
+		// Match still checks every selector on the unpartitioned path.
+		if len(names) == 0 || len(names) > 64/len(keys) || slices.Contains(names, "") {
+			names = []string{""}
 		}
 		for _, key := range keys {
 			k := matchKey{target, key}
 			partitions := c.index[k]
-			bucket := partitions[partition]
-			if template == nil {
-				delete(bucket, cc)
-				if len(bucket) == 0 {
-					delete(partitions, partition)
+			for _, partition := range names {
+				bucket := partitions[partition]
+				if template == nil {
+					delete(bucket, cc)
+					if len(bucket) == 0 {
+						delete(partitions, partition)
+					}
+					if len(partitions) == 0 {
+						delete(c.index, k)
+					}
+					continue
 				}
-				if len(partitions) == 0 {
-					delete(c.index, k)
+				if partitions == nil {
+					partitions = make(map[string]matchBucket)
+					c.index[k] = partitions
 				}
-				continue
+				if bucket == nil {
+					bucket = make(matchBucket)
+					partitions[partition] = bucket
+				}
+				bucket[cc] = template
 			}
-			if partitions == nil {
-				partitions = make(map[string]matchBucket)
-				c.index[k] = partitions
-			}
-			if bucket == nil {
-				bucket = make(matchBucket)
-				partitions[partition] = bucket
-			}
-			bucket[cc] = template
 		}
 	}
 }
@@ -72,14 +82,27 @@ func (c *Client) visitCandidates(target string, review any, visit func(*template
 	if indexer, ok := c.targets[target].(handler.ReviewIndexer); ok {
 		if key := indexer.ReviewKey(review); key != "" {
 			partition := ""
-			if p, ok := indexer.(handler.ReviewPartitioner); ok {
+			if p, ok := indexer.(interface{ ReviewPartition(any, string) string }); ok {
 				partition = p.ReviewPartition(review, key)
 			}
 			for _, k := range [...]string{"", key} {
 				partitions := c.index[matchKey{target, k}]
 				if partition == "" {
+					if len(partitions) == 1 {
+						for _, bucket := range partitions {
+							bucket.visit(visit)
+						}
+						continue
+					}
+					// A matcher indexed in several partitions must run only once.
+					seen := make(map[*constraintClient]struct{})
 					for _, bucket := range partitions {
-						bucket.visit(visit)
+						for cc, tmpl := range bucket {
+							if _, ok := seen[cc]; !ok {
+								seen[cc] = struct{}{}
+								visit(tmpl, cc)
+							}
+						}
 					}
 				} else {
 					partitions[""].visit(visit)

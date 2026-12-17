@@ -41,6 +41,21 @@ violation[response] {
     "msg": r.msg,
   }
 }
+
+# Single-constraint equivalent. The caller supplies an already paired input.
+violation[response] {
+  key := input.key
+  inp := input.pair
+  # Run the Template with Constraint.
+  data.template.violation[r] with input as inp
+  # Construct the response, defaulting "details" to empty object if it is not
+  # specified.
+  response := {
+    "key": key,
+    "details": object.get(r, "details", {}),
+    "msg": r.msg,
+  }
+}
 `
 )
 
