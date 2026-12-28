@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -119,8 +120,14 @@ func (d *Driver) AddTemplate(ctx context.Context, templ *templates.ConstraintTem
 	d.mtx.Lock()
 	defer d.mtx.Unlock()
 
+	err := d.compilers.addTemplate(templ, d.printEnabled, func(target string, compiler *ast.Compiler) (rego.PreparedEvalQuery, error) {
+		return d.prepare(ctx, compiler, target, "data.hooks.violation[result]")
+	})
+	if err != nil {
+		return err
+	}
 	d.targets[kind] = targets
-	return d.compilers.addTemplate(templ, d.printEnabled)
+	return nil
 }
 
 // RemoveTemplate removes all Compilers and Constraints for templ.
@@ -146,7 +153,7 @@ func (d *Driver) RemoveTemplate(ctx context.Context, templ *templates.Constraint
 // be evaluated against Constraint if the Constraint's key is passed.
 func (d *Driver) AddConstraint(ctx context.Context, constraint *unstructured.Unstructured) error {
 	// Note that this discards "status" as we only copy spec.parameters.
-	params, _, err := unstructured.NestedFieldNoCopy(constraint.Object, "spec", "parameters")
+	params, _, err := unstructured.NestedFieldCopy(constraint.Object, "spec", "parameters")
 	if err != nil {
 		return fmt.Errorf("%w: %v", constraints.ErrInvalidConstraint, err)
 	}
@@ -197,34 +204,17 @@ func (d *Driver) RemoveData(ctx context.Context, target string, path storage.Pat
 	return d.storage.removeData(ctx, target, path)
 }
 
-// eval runs a query against compiler.
-// path is the path to evaluate.
-// input is the already-parsed Rego Value to use as input.
-// Returns the Rego results, the trace if requested, or an error if there was
-// a problem executing the query.
-func (d *Driver) eval(ctx context.Context, compiler *ast.Compiler, target string, path []string, input ast.Value, opts ...reviews.ReviewOpt) (rego.ResultSet, *string, error) {
-	cfg := &reviews.ReviewCfg{}
-	for _, opt := range opts {
-		opt(cfg)
-	}
-
-	queryPath := strings.Builder{}
-	queryPath.WriteString("data")
-	for _, p := range path {
-		queryPath.WriteString(".")
-		queryPath.WriteString(p)
-	}
-
+// prepare binds the target store and driver-local builtins, never request state.
+func (d *Driver) prepare(ctx context.Context, compiler *ast.Compiler, target, query string) (rego.PreparedEvalQuery, error) {
 	store, err := d.storage.getStorage(ctx, target)
 	if err != nil {
-		return nil, nil, err
+		return rego.PreparedEvalQuery{}, err
 	}
 
 	args := []func(*rego.Rego){
 		rego.Compiler(compiler),
 		rego.Store(store),
-		rego.ParsedInput(input),
-		rego.Query(queryPath.String()),
+		rego.Query(query),
 		rego.EnablePrintStatements(d.printEnabled),
 		rego.PrintHook(d.printHook),
 		rego.SetRegoVersion(ast.RegoV0),
@@ -233,22 +223,29 @@ func (d *Driver) eval(ctx context.Context, compiler *ast.Compiler, target string
 		args = append(args, d.externalDataFunc)
 	}
 
+	return rego.New(args...).PrepareForEval(ctx)
+}
+
+// eval is for ad hoc storage queries used by Dump and tests.
+func (d *Driver) eval(ctx context.Context, compiler *ast.Compiler, target string, path []string, input ast.Value) (rego.ResultSet, *string, error) {
+	query, err := d.prepare(ctx, compiler, target, strings.Join(append([]string{"data"}, path...), "."))
+	if err != nil {
+		return nil, nil, err
+	}
+	defer query.Close()
+	return evalQuery(ctx, query, input, d.traceEnabled, nil, nil)
+}
+
+func evalQuery(ctx context.Context, query rego.PreparedEvalQuery, input ast.Value, trace bool, cancel topdown.Cancel, txn storage.Transaction) (rego.ResultSet, *string, error) {
+	if !trace {
+		res, err := query.Eval(ctx, rego.EvalCopyMaps(txn != nil), rego.EvalTransaction(txn), rego.EvalParsedInput(input), rego.EvalExternalCancel(cancel))
+		return res, nil, err
+	}
 	buf := topdown.NewBufferTracer()
-	if d.traceEnabled || cfg.TracingEnabled {
-		args = append(args, rego.QueryTracer(buf))
-	}
-
-	r := rego.New(args...)
-	res, err := r.Eval(ctx)
-
-	var t *string
-	if d.traceEnabled || cfg.TracingEnabled {
-		b := &bytes.Buffer{}
-		topdown.PrettyTrace(b, *buf)
-		t = ptr.To[string](b.String())
-	}
-
-	return res, t, err
+	res, err := query.Eval(ctx, rego.EvalParsedInput(input), rego.EvalExternalCancel(cancel), rego.EvalQueryTracer(buf))
+	b := &bytes.Buffer{}
+	topdown.PrettyTrace(b, *buf)
+	return res, ptr.To(b.String()), err
 }
 
 // Query evaluates constraints against the given review object and returns the results.
@@ -260,32 +257,46 @@ func (d *Driver) Query(ctx context.Context, target string, constraints []*unstru
 	constraintsByKind := toConstraintsByKind(constraints)
 
 	traceBuilder := strings.Builder{}
-	constraintsMap := drivers.KeyMap(constraints)
-	path := []string{"hooks", "violation[result]"}
+	var constraintsMap map[drivers.ConstraintKey]*unstructured.Unstructured
 
 	var results []*types.Result
 
-	// Round-trip review through JSON so that the review object is round-tripped
-	// once per call to Query instead of once per compiler.
-	reviewMap, err := toInterfaceMap(review)
+	reviewMap, err := reviewInput(review)
 	if err != nil {
 		return nil, err
 	}
-
-	d.mtx.RLock()
-	defer d.mtx.RUnlock()
 
 	cfg := &reviews.ReviewCfg{}
 	for _, opt := range opts {
 		opt(cfg)
 	}
 
-	// Add namespaceObject to review before the loop. This enables policies to access
-	// namespace labels and metadata via input.review.namespaceObject.
-	// Value is the namespace object for namespaced resources, or nil for cluster-scoped resources.
+	// Only use lazy conversion for native values with identical OPA and
+	// JSON representations. Otherwise preserve eager conversion errors,
+	// typed nil containers, and OPA's formatting of large numbers.
 	reviewMap["namespaceObject"] = cfg.Namespace
+	if cfg.Namespace == nil {
+		reviewMap["namespaceObject"] = map[string]any{}
+	}
+	var parsedReview ast.Value
+	if !lazySafe(reviewMap) {
+		parsedReview, err = ast.InterfaceToValue(reviewMap)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// All evaluations in this request have the same lifetime. Supplying the
+	// cancel handle avoids a separate watcher goroutine for every template.
+	cancel := topdown.NewCancel()
+	stop := context.AfterFunc(ctx, cancel.Cancel)
+	defer stop()
+
+	d.mtx.RLock()
+	defer d.mtx.RUnlock()
 
 	var statsEntries []*instrumentation.StatsEntry
+	var batchSeen bool
 
 	for kind, kindConstraints := range constraintsByKind {
 		evalStartTime := time.Now()
@@ -297,14 +308,28 @@ func (d *Driver) Query(ctx context.Context, target string, constraints []*unstru
 			return nil, fmt.Errorf("missing Template %q for target %q", kind, target)
 		}
 
-		// Parse input into an ast.Value to avoid round-tripping through JSON when
-		// possible.
-		parsedInput, err := toParsedInput(target, kindConstraints, reviewMap)
-		if err != nil {
-			return nil, err
+		if ctx.Err() != nil {
+			cancel.Cancel()
 		}
-
-		resultSet, trace, err := d.eval(ctx, compiler, target, path, parsedInput, opts...)
+		traceEnabled := d.traceEnabled || cfg.TracingEnabled
+		var resultSet rego.ResultSet
+		var trace *string
+		// The first batch used to force all subsequent singleton
+		// evaluations onto the eager path, which returns native numbers
+		// in parameter maps. Preserve that behavior even for lazy batches.
+		batch := len(kindConstraints) > 1
+		if parsedReview == nil && !traceEnabled && compiler.cacheable && (batch || !batchSeen) {
+			batchSeen = batch
+			resultSet, trace, err = d.evalKind(ctx, compiler.query, target, kindConstraints, reviewMap, &parsedReview, cancel)
+		} else {
+			if parsedReview == nil {
+				parsedReview, err = ast.InterfaceToValue(reviewMap)
+				if err != nil {
+					return nil, err
+				}
+			}
+			resultSet, trace, err = evalQuery(ctx, compiler.query, queryInput(target, kindConstraints, parsedReview), traceEnabled, cancel, nil)
+		}
 		evalEndTime := time.Since(evalStartTime)
 		if err != nil {
 			resultSet = make(rego.ResultSet, 0, len(kindConstraints))
@@ -326,12 +351,16 @@ func (d *Driver) Query(ctx context.Context, target string, constraints []*unstru
 			traceBuilder.WriteString(*trace)
 		}
 
-		kindResults, err := drivers.ToResults(constraintsMap, resultSet)
-		if err != nil {
-			return nil, err
+		if len(resultSet) != 0 {
+			if constraintsMap == nil {
+				constraintsMap = drivers.KeyMap(constraints)
+			}
+			kindResults, err := drivers.ToResults(constraintsMap, resultSet)
+			if err != nil {
+				return nil, err
+			}
+			results = append(results, kindResults...)
 		}
-
-		results = append(results, kindResults...)
 
 		if d.gatherStats || (cfg != nil && cfg.StatsEnabled) {
 			statsEntries = append(statsEntries,
@@ -479,6 +508,23 @@ func requireModuleRules(module *ast.Module, requiredRules map[string]struct{}) e
 	return nil
 }
 
+// ReviewInput lets a target reuse its decoded review. The returned map must
+// have the same fields and values as a JSON round trip through encoding/json.
+// Query takes ownership of the top-level map and only reads nested values.
+// Return nil to use the standard conversion.
+type ReviewInput interface {
+	RegoReviewInput() (map[string]any, error)
+}
+
+func reviewInput(obj any) (map[string]any, error) {
+	if provider, ok := obj.(ReviewInput); ok {
+		if m, err := provider.RegoReviewInput(); m != nil || err != nil {
+			return m, err
+		}
+	}
+	return toInterfaceMap(obj)
+}
+
 func toInterfaceMap(obj interface{}) (map[string]interface{}, error) {
 	jsn, err := json.Marshal(obj)
 	if err != nil {
@@ -493,19 +539,6 @@ func toInterfaceMap(obj interface{}) (map[string]interface{}, error) {
 	return result, nil
 }
 
-func toKeySlice(constraints []*unstructured.Unstructured) []interface{} {
-	var keys []interface{}
-	for _, constraint := range constraints {
-		key := drivers.ConstraintKeyFrom(constraint)
-		keys = append(keys, map[string]interface{}{
-			"kind": key.Kind,
-			"name": key.Name,
-		})
-	}
-
-	return keys
-}
-
 func toConstraintsByKind(constraints []*unstructured.Unstructured) map[string][]*unstructured.Unstructured {
 	constraintsByKind := make(map[string][]*unstructured.Unstructured)
 	for _, constraint := range constraints {
@@ -516,18 +549,121 @@ func toConstraintsByKind(constraints []*unstructured.Unstructured) map[string][]
 	return constraintsByKind
 }
 
-func toParsedInput(target string, constraints []*unstructured.Unstructured, review map[string]interface{}) (ast.Value, error) {
-	// Store constraint keys in a format InterfaceToValue does not need to
-	// round-trip through JSON.
-	constraintKeys := toKeySlice(constraints)
-
-	input := map[string]interface{}{
-		"target":      target,
-		"constraints": constraintKeys,
-		"review":      review,
+func queryInput(target string, constraints []*unstructured.Unstructured, review ast.Value) ast.Value {
+	keys := make([]*ast.Term, len(constraints))
+	for i, constraint := range constraints {
+		key := drivers.ConstraintKeyFrom(constraint)
+		keys[i] = ast.ObjectTerm(
+			ast.Item(ast.StringTerm("kind"), ast.StringTerm(key.Kind)),
+			ast.Item(ast.StringTerm("name"), ast.StringTerm(key.Name)),
+		)
 	}
+	return ast.NewObject(
+		ast.Item(ast.StringTerm("target"), ast.StringTerm(target)),
+		ast.Item(ast.StringTerm("constraints"), ast.ArrayTerm(keys...)),
+		ast.Item(ast.StringTerm("review"), ast.NewTerm(review)),
+	)
+}
 
-	// Parse input into an ast.Value to avoid round-tripping through JSON when
-	// possible.
-	return ast.InterfaceToValue(input)
+// lazySafe excludes values for which lazy lookup could panic or expose a
+// different representation to a builtin. In particular OPA formats floats
+// with Go's 'g' format, whereas JSON uses decimal notation up to 1e21.
+func lazySafe(value any) bool {
+	return lazyValue(value, true)
+}
+
+func lazyValue(value any, numbers bool) bool {
+	switch v := value.(type) {
+	case nil, bool, string:
+		return true
+	case int64:
+		return numbers
+	case float64:
+		return numbers && (v == 0 || (math.Abs(v) >= 1e-4 && math.Abs(v) < 1e6))
+	case map[string]any:
+		if v == nil {
+			return false
+		}
+		for _, x := range v {
+			if !lazyValue(x, numbers) {
+				return false
+			}
+		}
+		return true
+	case []any:
+		if v == nil {
+			return false
+		}
+		for _, x := range v {
+			if !lazyValue(x, numbers) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+// Read every parameter in the evaluation transaction. Keep the pairs in
+// a lazy object keyed by name: an array of pairs would hash the entire
+// review on insertion, even if the policy only reads one field.
+func (d *Driver) evalKind(ctx context.Context, query rego.PreparedEvalQuery, target string, constraints []*unstructured.Unstructured, review map[string]any, parsedReview *ast.Value, cancel topdown.Cancel) (rego.ResultSet, *string, error) {
+	store, err := d.storage.getStorage(ctx, target)
+	if err != nil {
+		return nil, nil, err
+	}
+	txn, err := store.NewTransaction(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer store.Abort(ctx, txn)
+	var names []any
+	var pairs map[string]any
+	if len(constraints) > 1 {
+		names = make([]any, 0, len(constraints))
+		pairs = make(map[string]any, len(constraints))
+	}
+	for _, constraint := range constraints {
+		key := drivers.ConstraintKeyFrom(constraint)
+		params, err := store.Read(ctx, txn, key.StoragePath())
+		if storage.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		// Singletons already copy numbers as json.Number. Batches
+		// historically expose native numbers in parameter maps.
+		if !lazyValue(params, len(constraints) == 1) {
+			parsed, err := ast.InterfaceToValue(review)
+			if err != nil {
+				return nil, nil, err
+			}
+			input := queryInput(target, constraints, parsed)
+			if len(constraints) == 1 {
+				return evalQuery(ctx, query, input, false, cancel, txn)
+			}
+			// Reuse the parsed review for subsequent kinds as on the
+			// original batch path. ToResult deep-copies the binding.
+			*parsedReview = parsed
+			results, err := query.Eval(ctx, rego.EvalTransaction(txn), rego.EvalParsedInput(input), rego.EvalExternalCancel(cancel))
+			return results, nil, err
+		}
+		pair := map[string]any{"review": review, "parameters": params}
+		if len(constraints) == 1 {
+			input := ast.LazyObject(map[string]any{
+				"key":  map[string]any{"kind": key.Kind, "name": key.Name},
+				"pair": pair,
+			})
+			return evalQuery(ctx, query, input, false, cancel, txn)
+		}
+		names = append(names, key.Name)
+		pairs[key.Name] = pair
+	}
+	if len(names) == 0 {
+		return nil, nil, nil
+	}
+	input := ast.LazyObject(map[string]any{"kind": constraints[0].GetKind(), "names": names, "pairs": pairs})
+	return evalQuery(ctx, query, input, false, cancel, txn)
 }
