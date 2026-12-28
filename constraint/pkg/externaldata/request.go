@@ -99,6 +99,9 @@ func (c *ClientCache) SendRequestToProvider(ctx context.Context, provider *unver
 		return nil, http.StatusInternalServerError, fmt.Errorf("failed to create external data request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	// A nil Idempotency-Key lets net/http retry the POST when a stale
+	// keep-alive connection fails, without sending the header.
+	req.Header["Idempotency-Key"] = nil
 
 	ctxWithDeadline, cancel := context.WithDeadline(ctx, time.Now().Add(time.Duration(provider.Spec.Timeout)*time.Second))
 	defer cancel()

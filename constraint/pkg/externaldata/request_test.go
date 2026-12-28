@@ -14,6 +14,7 @@ import (
 	"net/http/httptrace"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/open-policy-agent/frameworks/constraint/pkg/apis/externaldata/unversioned"
@@ -515,4 +516,63 @@ func TestDefaultSendRequestToProvider_Integration(t *testing.T) {
 
 	// Clean up to avoid polluting other tests via the package-level cache
 	defaultClientCache.Invalidate(provider.GetName())
+}
+
+// TestSendRequestToProvider_RetriesOnClosedKeepAliveConnection simulates a
+// provider closing an idle keep-alive connection just as the client reuses it.
+func TestSendRequestToProvider_RetriesOnClosedKeepAliveConnection(t *testing.T) {
+	var requests atomic.Int32
+	var idempotencyKeySent atomic.Bool
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := r.Header["Idempotency-Key"]; ok {
+			idempotencyKeySent.Store(true)
+		}
+		if requests.Add(1) == 2 {
+			hijacker, ok := w.(http.Hijacker)
+			if !ok {
+				t.Error("response writer does not support hijacking")
+				return
+			}
+			conn, _, err := hijacker.Hijack()
+			if err != nil {
+				t.Errorf("failed to hijack connection: %v", err)
+				return
+			}
+			_ = conn.Close()
+			return
+		}
+		_ = json.NewEncoder(w).Encode(ProviderResponse{
+			APIVersion: "externaldata.gatekeeper.sh/v1beta1",
+			Kind:       "ProviderResponse",
+			Response: Response{
+				Idempotent: true,
+				Items:      []Item{{Key: "key1", Value: "value1"}},
+			},
+		})
+	}))
+	defer server.Close()
+
+	cache := NewClientCache()
+	provider := newTLSProvider("closed-keepalive-provider", server)
+	defer cache.Invalidate(provider.GetName())
+
+	for i := 1; i <= 2; i++ {
+		resp, statusCode, err := cache.SendRequestToProvider(context.Background(), provider, []string{"key1"}, nil)
+		if err != nil {
+			t.Fatalf("request %d failed: %v", i, err)
+		}
+		if statusCode != http.StatusOK {
+			t.Fatalf("request %d: expected status %d, got %d", i, http.StatusOK, statusCode)
+		}
+		if len(resp.Response.Items) != 1 || resp.Response.Items[0].Value != "value1" {
+			t.Fatalf("request %d: unexpected response items: %+v", i, resp.Response.Items)
+		}
+	}
+
+	if got := requests.Load(); got != 3 {
+		t.Errorf("expected provider to see 3 requests (one retried), got %d", got)
+	}
+	if idempotencyKeySent.Load() {
+		t.Error("expected Idempotency-Key header not to be sent to the provider")
+	}
 }
