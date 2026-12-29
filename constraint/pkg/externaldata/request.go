@@ -34,6 +34,12 @@ type RegoRequest struct {
 }
 
 // ProviderRequest is the API request for the external data provider.
+//
+// A provider may receive the same ProviderRequest more than once, including
+// after it has fully processed the first copy: when a reused keep-alive
+// connection fails before a response arrives, net/http sends the same POST
+// again on a new connection. Providers must treat each request as an
+// idempotent, read-only lookup of its keys.
 type ProviderRequest struct {
 	// APIVersion is the API version of the external data provider.
 	APIVersion string `json:"apiVersion,omitempty"`
@@ -100,7 +106,8 @@ func (c *ClientCache) SendRequestToProvider(ctx context.Context, provider *unver
 	}
 	req.Header.Set("Content-Type", "application/json")
 	// A nil Idempotency-Key lets net/http retry the POST when a stale
-	// keep-alive connection fails, without sending the header.
+	// keep-alive connection fails, without sending the header. The retry can
+	// reach a provider that already processed the request; see ProviderRequest.
 	req.Header["Idempotency-Key"] = nil
 
 	ctxWithDeadline, cancel := context.WithDeadline(ctx, time.Now().Add(time.Duration(provider.Spec.Timeout)*time.Second))
