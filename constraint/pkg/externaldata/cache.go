@@ -132,12 +132,10 @@ func (c *ProviderResponseCache) invalidateProviderResponseCache() {
 			return false
 		}
 
+		// CompareAndDelete, not Delete: a lookup may store a fresh result for
+		// this key after Range read the expired one.
 		if c.Expired(value) {
-			key, ok := k.(CacheKey)
-			if !ok {
-				return false
-			}
-			c.Remove(key)
+			c.cache.CompareAndDelete(k, v)
 		}
 		return true
 	})

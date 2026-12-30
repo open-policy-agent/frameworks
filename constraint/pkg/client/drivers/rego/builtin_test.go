@@ -161,8 +161,34 @@ func TestExternalDataBuiltin_ErrorCachingDisabled(t *testing.T) {
 	if want := [][]interface{}{{"bad", "provider not ready"}}; !reflect.DeepEqual(second.Errors, want) {
 		t.Errorf("errors = %v, want %v", second.Errors, want)
 	}
-	if cached, err := cache.Get(externaldata.CacheKey{ProviderName: isolationProviderName, Key: "bad"}); err == nil {
-		t.Errorf("item error was cached: %+v", cached)
+	cached, err := cache.Get(externaldata.CacheKey{ProviderName: isolationProviderName, Key: "bad"})
+	if err != nil {
+		t.Fatalf("item error was not stored: %v", err)
+	}
+	if !cache.Expired(cached) {
+		t.Errorf("item error is not expired with error caching disabled: %+v", cached)
+	}
+}
+
+func TestExternalDataBuiltin_ErrorAfterValueForSameKey(t *testing.T) {
+	cache := newResponseCache(t, time.Minute, 0)
+	var calls int
+	send := func(_ context.Context, _ *unversioned.Provider, keys []string, _ *tls.Certificate) (*externaldata.ProviderResponse, int, error) {
+		calls++
+		items := []externaldata.Item{{Key: keys[0], Value: "ok"}, {Key: keys[0], Error: "provider not ready"}}
+		return &externaldata.ProviderResponse{Response: externaldata.Response{Items: items, Idempotent: true}}, http.StatusOK, nil
+	}
+	d := &Driver{
+		providerCache:         newProviderCache(t),
+		providerResponseCache: cache,
+		sendRequestToProvider: send,
+	}
+
+	callBuiltin(t, d, "key")
+	callBuiltin(t, d, "key")
+
+	if calls != 2 {
+		t.Errorf("provider called %d times, want 2: the earlier value for the key must not be served from the cache", calls)
 	}
 }
 

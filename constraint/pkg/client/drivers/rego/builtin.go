@@ -79,11 +79,7 @@ func externalDataBuiltin(d *Driver) func(bctx rego.BuiltinContext, regorequest *
 
 			// update provider response cache if it is enabled
 			if d.providerResponseCache != nil {
-				cacheErrors := d.providerResponseCache.ErrorTTL() > 0
 				for _, item := range externaldataResponse.Response.Items {
-					if item.Error != "" && !cacheErrors {
-						continue
-					}
 					d.providerResponseCache.Upsert(
 						externaldata.CacheKey{
 							ProviderName: regoReq.ProviderName,
