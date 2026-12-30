@@ -14,6 +14,7 @@ import (
 	"net/http/httptrace"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/open-policy-agent/frameworks/constraint/pkg/apis/externaldata/unversioned"
@@ -515,4 +516,100 @@ func TestDefaultSendRequestToProvider_Integration(t *testing.T) {
 
 	// Clean up to avoid polluting other tests via the package-level cache
 	defaultClientCache.Invalidate(provider.GetName())
+}
+
+// TestSendRequestToProvider_RetriesOnClosedKeepAliveConnection simulates a
+// provider closing an idle keep-alive connection just as the client reuses it,
+// after the provider has read the whole request.
+func TestSendRequestToProvider_RetriesOnClosedKeepAliveConnection(t *testing.T) {
+	var mu sync.Mutex
+	var bodies [][]byte
+	var idempotencyKeySent atomic.Bool
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := r.Header["Idempotency-Key"]; ok {
+			idempotencyKeySent.Store(true)
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("failed to read request body: %v", err)
+			return
+		}
+		mu.Lock()
+		bodies = append(bodies, body)
+		requestNumber := len(bodies)
+		mu.Unlock()
+
+		if requestNumber == 2 {
+			hijacker, ok := w.(http.Hijacker)
+			if !ok {
+				t.Error("response writer does not support hijacking")
+				return
+			}
+			conn, _, err := hijacker.Hijack()
+			if err != nil {
+				t.Errorf("failed to hijack connection: %v", err)
+				return
+			}
+			_ = conn.Close()
+			return
+		}
+
+		var req ProviderRequest
+		if err := json.Unmarshal(body, &req); err != nil {
+			t.Errorf("failed to unmarshal request body: %v", err)
+			return
+		}
+		items := make([]Item, 0, len(req.Request.Keys))
+		for _, key := range req.Request.Keys {
+			items = append(items, Item{Key: key, Value: key + "-value"})
+		}
+		_ = json.NewEncoder(w).Encode(ProviderResponse{
+			APIVersion: "externaldata.gatekeeper.sh/v1beta1",
+			Kind:       "ProviderResponse",
+			Response:   Response{Idempotent: true, Items: items},
+		})
+	}))
+	defer server.Close()
+
+	cache := NewClientCache()
+	provider := newTLSProvider("closed-keepalive-provider", server)
+	defer cache.Invalidate(provider.GetName())
+
+	sentKeys := [][]string{{"key1"}, {"key2", "key3"}}
+	for i, keys := range sentKeys {
+		resp, statusCode, err := cache.SendRequestToProvider(context.Background(), provider, keys, nil)
+		if err != nil {
+			t.Fatalf("request %d failed: %v", i+1, err)
+		}
+		if statusCode != http.StatusOK {
+			t.Fatalf("request %d: expected status %d, got %d", i+1, http.StatusOK, statusCode)
+		}
+		var gotKeys []string
+		for _, item := range resp.Response.Items {
+			gotKeys = append(gotKeys, item.Key)
+		}
+		if !reflect.DeepEqual(gotKeys, keys) {
+			t.Fatalf("request %d: expected response for keys %v, got items %+v", i+1, keys, resp.Response.Items)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(bodies) != 3 {
+		t.Fatalf("expected provider to see 3 requests (one retried), got %d", len(bodies))
+	}
+	dropped, retried := bodies[1], bodies[2]
+	if !bytes.Equal(dropped, retried) {
+		t.Errorf("expected retried body to equal dropped body:\ndropped: %s\nretried: %s", dropped, retried)
+	}
+	var retriedReq ProviderRequest
+	if err := json.Unmarshal(retried, &retriedReq); err != nil {
+		t.Fatalf("failed to unmarshal retried request body: %v", err)
+	}
+	if !reflect.DeepEqual(retriedReq.Request.Keys, sentKeys[1]) {
+		t.Errorf("expected retried request keys %v, got %v", sentKeys[1], retriedReq.Request.Keys)
+	}
+	if idempotencyKeySent.Load() {
+		t.Error("expected Idempotency-Key header not to be sent to the provider")
+	}
 }

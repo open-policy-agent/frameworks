@@ -346,6 +346,12 @@ already a global OPA built-in, `rego.New` with a Provider cache returns
 `rego.ErrExternalDataRegisteredGlobally`. Without a Provider cache, the driver
 does not provide `external_data` and does not check for a global one.
 
+A provider may receive the same request more than once. When a reused
+keep-alive connection fails before the provider's response arrives, net/http
+sends the same POST again on a new connection, even if the provider already
+processed the first one. Providers must treat requests as idempotent,
+read-only lookups.
+
 ### Debugging
 
 There are three helpful levers for debugging:
