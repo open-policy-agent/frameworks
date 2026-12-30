@@ -41,7 +41,7 @@ func externalDataBuiltin(d *Driver) func(bctx rego.BuiltinContext, regorequest *
 					Key:          k,
 				},
 			)
-			if err != nil || time.Since(time.Unix(cachedResponse.Received, 0)) > d.providerResponseCache.TTL {
+			if err != nil || d.providerResponseCache.Expired(cachedResponse) {
 				// key is not found or cache entry is stale, add key to the provider request keys
 				providerRequestKeys = append(providerRequestKeys, k)
 			} else {

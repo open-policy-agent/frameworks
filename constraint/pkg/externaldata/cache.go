@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 	"weak"
 
@@ -25,10 +26,17 @@ type ProviderCache struct {
 	clientCaches []weak.Pointer[ClientCache]
 }
 
+// DefaultProviderResponseErrorTTL is how long a ProviderResponseCache serves a
+// cached per-key provider error unless SetErrorTTL configures otherwise.
+const DefaultProviderResponseErrorTTL = 10 * time.Second
+
 // ProviderResponseCache caches responses from external data providers.
 type ProviderResponseCache struct {
 	cache sync.Map
 	TTL   time.Duration
+	// errorTTL is nil until SetErrorTTL is called, so a cache built without the
+	// constructor still gets DefaultProviderResponseErrorTTL.
+	errorTTL atomic.Pointer[time.Duration]
 }
 
 // CacheKey is the key for looking up cached provider responses.
@@ -53,10 +61,46 @@ func NewProviderResponseCache(ctx context.Context, ttl time.Duration) *ProviderR
 	}
 
 	go wait.UntilWithContext(ctx, func(_ context.Context) {
-		providerResponseCache.invalidateProviderResponseCache(providerResponseCache.TTL)
+		providerResponseCache.invalidateProviderResponseCache()
 	}, ttl)
 
 	return providerResponseCache
+}
+
+// SetErrorTTL sets how long values with a non-empty Error are served from the
+// cache. It is capped at TTL, and zero disables caching of errors without
+// affecting successful values. A negative ttl is rejected. It is safe to call
+// while the cache is in use.
+func (c *ProviderResponseCache) SetErrorTTL(ttl time.Duration) error {
+	if ttl < 0 {
+		return fmt.Errorf("provider response cache error TTL must not be negative, got %v", ttl)
+	}
+	c.errorTTL.Store(&ttl)
+	return nil
+}
+
+// ErrorTTL returns the effective TTL for values with a non-empty Error: the
+// configured error TTL capped at TTL. Zero means errors are not cached.
+func (c *ProviderResponseCache) ErrorTTL() time.Duration {
+	errorTTL := DefaultProviderResponseErrorTTL
+	if configured := c.errorTTL.Load(); configured != nil {
+		errorTTL = *configured
+	}
+	return max(min(errorTTL, c.TTL), 0)
+}
+
+// Expired reports whether value is older than the TTL that applies to it:
+// ErrorTTL if it has an Error, TTL otherwise. Callers must not serve an
+// expired value.
+func (c *ProviderResponseCache) Expired(value *CacheValue) bool {
+	ttl := c.TTL
+	if value.Error != "" {
+		ttl = c.ErrorTTL()
+		if ttl == 0 {
+			return true
+		}
+	}
+	return time.Since(time.Unix(value.Received, 0)) > ttl
 }
 
 // Get retrieves a cached value by key.
@@ -81,19 +125,17 @@ func (c *ProviderResponseCache) Remove(key CacheKey) {
 	c.cache.Delete(key)
 }
 
-func (c *ProviderResponseCache) invalidateProviderResponseCache(ttl time.Duration) {
+func (c *ProviderResponseCache) invalidateProviderResponseCache() {
 	c.cache.Range(func(k, v interface{}) bool {
 		value, ok := v.(*CacheValue)
 		if !ok {
 			return false
 		}
 
-		if time.Since(time.Unix(value.Received, 0)) > ttl {
-			key, ok := k.(CacheKey)
-			if !ok {
-				return false
-			}
-			c.Remove(key)
+		// CompareAndDelete, not Delete: a lookup may store a fresh result for
+		// this key after Range read the expired one.
+		if c.Expired(value) {
+			c.cache.CompareAndDelete(k, v)
 		}
 		return true
 	})

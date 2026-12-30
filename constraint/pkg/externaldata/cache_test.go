@@ -409,3 +409,88 @@ func TestProviderCache_SetClientCacheRegistration(t *testing.T) {
 		t.Errorf("got %d registered ClientCaches, want 1", got)
 	}
 }
+
+func TestProviderResponseCache_ErrorTTL(t *testing.T) {
+	tests := []struct {
+		name     string
+		ttl      time.Duration
+		errorTTL *time.Duration
+		want     time.Duration
+	}{
+		{name: "default", ttl: time.Minute, want: DefaultProviderResponseErrorTTL},
+		{name: "default capped at TTL", ttl: 5 * time.Second, want: 5 * time.Second},
+		{name: "configured", ttl: time.Minute, errorTTL: new(30 * time.Second), want: 30 * time.Second},
+		{name: "configured capped at TTL", ttl: time.Minute, errorTTL: new(time.Hour), want: time.Minute},
+		{name: "disabled", ttl: time.Minute, errorTTL: new(time.Duration(0)), want: 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cache := NewProviderResponseCache(t.Context(), tt.ttl)
+			if tt.errorTTL != nil {
+				if err := cache.SetErrorTTL(*tt.errorTTL); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := cache.ErrorTTL(); got != tt.want {
+				t.Errorf("ErrorTTL() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestProviderResponseCache_SetErrorTTLRejectsNegative(t *testing.T) {
+	cache := NewProviderResponseCache(t.Context(), time.Minute)
+	if err := cache.SetErrorTTL(-time.Second); err == nil {
+		t.Error("SetErrorTTL(-1s) returned nil error")
+	}
+	if got := cache.ErrorTTL(); got != DefaultProviderResponseErrorTTL {
+		t.Errorf("ErrorTTL() after rejected SetErrorTTL = %v, want %v", got, DefaultProviderResponseErrorTTL)
+	}
+}
+
+func TestProviderResponseCache_Expired(t *testing.T) {
+	ago := func(d time.Duration) int64 { return time.Now().Add(-d).Unix() }
+	tests := []struct {
+		name     string
+		errorTTL time.Duration
+		value    CacheValue
+		want     bool
+	}{
+		{name: "fresh value", errorTTL: 10 * time.Second, value: CacheValue{Received: ago(30 * time.Second), Value: "v"}, want: false},
+		{name: "stale value", errorTTL: 10 * time.Second, value: CacheValue{Received: ago(2 * time.Minute), Value: "v"}, want: true},
+		{name: "fresh error", errorTTL: 10 * time.Second, value: CacheValue{Received: ago(0), Error: "e"}, want: false},
+		{name: "stale error", errorTTL: 10 * time.Second, value: CacheValue{Received: ago(12 * time.Second), Error: "e"}, want: true},
+		{name: "error caching disabled", errorTTL: 0, value: CacheValue{Received: ago(0), Error: "e"}, want: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cache := NewProviderResponseCache(t.Context(), time.Minute)
+			if err := cache.SetErrorTTL(tt.errorTTL); err != nil {
+				t.Fatal(err)
+			}
+			if got := cache.Expired(&tt.value); got != tt.want {
+				t.Errorf("Expired() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestProviderResponseCache_InvalidateRemovesExpiredErrors(t *testing.T) {
+	cache := &ProviderResponseCache{TTL: time.Minute}
+	received := time.Now().Add(-12 * time.Second).Unix()
+	valueKey := CacheKey{ProviderName: "test", Key: "value"}
+	errorKey := CacheKey{ProviderName: "test", Key: "error"}
+	cache.Upsert(valueKey, CacheValue{Received: received, Value: "v"})
+	cache.Upsert(errorKey, CacheValue{Received: received, Error: "e"})
+
+	cache.invalidateProviderResponseCache()
+
+	if _, err := cache.Get(valueKey); err != nil {
+		t.Errorf("unexpired value was removed: %v", err)
+	}
+	if _, err := cache.Get(errorKey); err == nil {
+		t.Error("expired error was not removed")
+	}
+}
